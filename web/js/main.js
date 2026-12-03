@@ -1,0 +1,530 @@
+import { makeCamera, project, unproject, scale, istParts, RUNWAYS } from "./geo.js";
+import { Tracker, airlineFor, phaseOf } from "./flights.js";
+import { simulateAircraft } from "./sim.js";
+import { drawGround, sceneSprites, LABELS } from "./scene.js";
+import { Traffic } from "./traffic.js";
+import { drawPlane, edgeMarker } from "./planes.js";
+import { Metro } from "./metro.js";
+
+const $ = (id) => document.getElementById(id);
+const stage = $("stage");
+const world = $("world");
+const overlay = $("overlay");
+const wctx = world.getContext("2d");
+const octx = overlay.getContext("2d");
+const tooltip = $("tooltip");
+
+const params = new URLSearchParams(location.search);
+
+// ?at=HH:MM shifts the clock so the scene shows that IST time (handy for a
+// demo at night, or to see rush hour). Live data is only used at the real time.
+const clockOffset = (() => {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(params.get("at") || "");
+  if (!m) return 0;
+  const want = Number(m[1]) * 3600 + Number(m[2]) * 60;
+  return (want - istParts(Date.now()).secondsOfDay) * 1000;
+})();
+const clock = () => Date.now() + clockOffset;
+const state = {
+  mode: "connecting", // live | sim
+  forceSim: params.get("sim") === "1" || params.has("at"),
+  pixel: params.get("pixel") !== "0",
+  rain: params.get("rain") === "1" ? true : null, // null = automatic
+  nightOverride: params.has("night") ? params.get("night") === "1" : null,
+  selected: null,
+  follow: false,
+  hoverHex: null,
+  mouse: null,
+  lastLive: 0,
+  error: "",
+};
+
+const cam = makeCamera(innerWidth, innerHeight);
+const HOME = { cx: 400, cy: 0, zoom: 1.3 };
+Object.assign(cam, HOME);
+const tracker = new Tracker();
+const traffic = new Traffic();
+let metro = null;
+let raindrops = [];
+
+// ---------------------------------------------------------------- data feed
+async function poll() {
+  if (state.forceSim) return useSim();
+  try {
+    const res = await fetch("api/flights", { cache: "no-store" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const doc = await res.json();
+    if (doc.mode === "live" && Array.isArray(doc.data?.ac)) {
+      state.mode = "live";
+      state.lastLive = clock();
+      tracker.update(doc.data.ac, clock() - (doc.age_ms || 0));
+      return;
+    }
+    state.error = doc.error || "";
+  } catch (e) {
+    state.error = String(e.message || e);
+  }
+  useSim();
+}
+
+function useSim() {
+  if (state.mode === "live" && clock() - state.lastLive < 30_000) return; // brief blip: keep coasting
+  if (state.mode !== "sim") tracker.planes.clear();
+  state.mode = "sim";
+  tracker.update(simulateAircraft(clock()), clock());
+}
+
+poll();
+setInterval(poll, 5000);
+// The simulation is cheap; refresh it more often than the network poll.
+setInterval(() => state.mode === "sim" && tracker.update(simulateAircraft(clock()), clock()), 1000);
+
+fetch("data/metro.json")
+  .then((r) => r.json())
+  .then((cfg) => (metro = new Metro(cfg)))
+  .catch(() => ($("metro-count").textContent = "metro data unavailable"));
+
+// ---------------------------------------------------------------- layout
+function resize() {
+  const r = stage.getBoundingClientRect();
+  cam.width = r.width;
+  cam.height = r.height;
+  const dpr = window.devicePixelRatio || 1;
+  // Pixel mode renders the world at half resolution and scales it up crisply.
+  cam.dpr = state.pixel ? 0.5 : dpr;
+  world.width = Math.round(r.width * cam.dpr);
+  world.height = Math.round(r.height * cam.dpr);
+  world.classList.toggle("pixelated", state.pixel);
+  overlay.width = Math.round(r.width * dpr);
+  overlay.height = Math.round(r.height * dpr);
+  overlay.dataset.dpr = dpr;
+}
+addEventListener("resize", resize);
+resize();
+if (cam.width < 700) {
+  // Phones: start zoomed out with the flight list tucked away.
+  HOME.zoom = 0.8;
+  cam.zoom = 0.8;
+  $("panel").classList.add("collapsed");
+  $("collapse").textContent = "+";
+}
+
+function viewBounds(pad = 0) {
+  const corners = [unproject(cam, 0, 0), unproject(cam, cam.width, 0), unproject(cam, 0, cam.height), unproject(cam, cam.width, cam.height)];
+  const xs = corners.map((c) => c.x);
+  const ys = corners.map((c) => c.y);
+  const b = { x0: Math.min(...xs) - pad, x1: Math.max(...xs) + pad, y0: Math.min(...ys) - pad, y1: Math.max(...ys) + pad };
+  b.contains = (x, y, p = 0) => x >= b.x0 - p && x <= b.x1 + p && y >= b.y0 - p && y <= b.y1 + p;
+  return b;
+}
+
+// ---------------------------------------------------------------- input
+const clampZoom = (z) => Math.max(0.15, Math.min(14, z));
+
+function zoomAt(factor, sx = cam.width / 2, sy = cam.height / 2) {
+  const before = unproject(cam, sx, sy);
+  cam.zoom = clampZoom(cam.zoom * factor);
+  const after = unproject(cam, sx, sy);
+  cam.cx += before.x - after.x;
+  cam.cy += before.y - after.y;
+}
+
+let drag = null;
+const pointers = new Map();
+stage.addEventListener("pointerdown", (e) => {
+  if (e.target.closest("#panel, #zoom, #hud")) return;
+  stage.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+  drag = { x: e.offsetX, y: e.offsetY, moved: 0, pinch: null };
+});
+stage.addEventListener("pointermove", (e) => {
+  state.mouse = { x: e.offsetX, y: e.offsetY };
+  if (!drag || !pointers.has(e.pointerId)) return;
+  const prev = pointers.get(e.pointerId);
+  pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (drag.pinch) zoomAt(d / drag.pinch, (a.x + b.x) / 2, (a.y + b.y) / 2);
+    drag.pinch = d;
+    drag.moved += 10;
+    return;
+  }
+  const s = scale(cam);
+  const dx = e.offsetX - prev.x;
+  const dy = e.offsetY - prev.y;
+  drag.moved += Math.abs(dx) + Math.abs(dy);
+  if (drag.moved > 4) {
+    stage.classList.add("dragging");
+    state.follow = false;
+    // Inverse of the iso projection for a screen-space delta.
+    const a = dx / s;
+    const b = dy / (s * 0.5);
+    cam.cx -= (a + b) / 2;
+    cam.cy -= (b - a) / 2;
+  }
+});
+const endPointer = (e) => {
+  pointers.delete(e.pointerId);
+  if (drag && pointers.size === 0) {
+    if (drag.moved <= 4) clickAt(e.offsetX, e.offsetY);
+    drag = null;
+    stage.classList.remove("dragging");
+  } else if (drag) drag.pinch = null;
+};
+stage.addEventListener("pointerup", endPointer);
+stage.addEventListener("pointercancel", endPointer);
+stage.addEventListener("pointerleave", () => (state.mouse = null));
+stage.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  zoomAt(Math.exp(-e.deltaY * 0.0015), e.offsetX, e.offsetY);
+}, { passive: false });
+
+document.querySelectorAll("#zoom [data-zoom]").forEach((b) => b.addEventListener("click", () => zoomAt(Number(b.dataset.zoom))));
+$("home").addEventListener("click", () => {
+  Object.assign(cam, HOME);
+  state.follow = false;
+  state.selected = null;
+});
+$("collapse").addEventListener("click", () => {
+  const p = $("panel");
+  p.classList.toggle("collapsed");
+  $("collapse").textContent = p.classList.contains("collapsed") ? "+" : "–";
+});
+
+addEventListener("keydown", (e) => {
+  if (e.target.closest?.("input, textarea")) return;
+  const k = e.key.toLowerCase();
+  if (k === "p") {
+    state.pixel = !state.pixel;
+    resize();
+  } else if (k === "r") state.rain = !(state.rain ?? autoRain());
+  else if (k === "n") state.nightOverride = !(state.nightOverride ?? autoNight());
+  else if (k === "+" || k === "=") zoomAt(1.25);
+  else if (k === "-") zoomAt(0.8);
+  else if (k === "escape") {
+    state.selected = null;
+    state.follow = false;
+  } else if (k === "s") {
+    state.forceSim = !state.forceSim;
+    state.mode = "connecting";
+    tracker.planes.clear();
+    poll();
+  }
+});
+
+let screenPlanes = [];
+function planeAt(sx, sy, radius = 16) {
+  let best = null;
+  let bd = radius;
+  for (const sp of screenPlanes) {
+    const d = Math.hypot(sp.sx - sx, sp.sy - sy);
+    if (d < bd) {
+      bd = d;
+      best = sp.p;
+    }
+  }
+  return best;
+}
+
+function clickAt(sx, sy) {
+  const p = planeAt(sx, sy, 22);
+  if (p) select(p.hex);
+  else {
+    state.selected = null;
+    state.follow = false;
+  }
+}
+
+function select(hex) {
+  state.selected = hex;
+  state.follow = true;
+  if (cam.zoom < 1.5) cam.zoom = 1.5;
+}
+
+// ---------------------------------------------------------------- environment
+function autoNight(ms = clock()) {
+  const h = istParts(ms).hours;
+  return h < 6 || h >= 19;
+}
+function autoRain(ms = clock()) {
+  // Bengaluru's famous 4 pm drizzle: on roughly a third of afternoons.
+  const p = istParts(ms);
+  const day = Math.floor((ms + 5.5 * 3600e3) / 86400e3);
+  return p.hours >= 15 && p.hours < 18 && (day * 2654435761) % 3 === 0;
+}
+function tint(ms) {
+  if (state.nightOverride !== null) return state.nightOverride ? { c: "#4a5890", night: true } : { c: null, night: false };
+  const h = istParts(ms).hours + istParts(ms).minutes / 60;
+  if (h >= 6 && h < 7) return { c: "#ffd7b0", night: false };
+  if (h >= 18 && h < 19) return { c: "#f4b58a", night: false };
+  if (h >= 19 || h < 6) return { c: "#4a5890", night: true };
+  return { c: null, night: false };
+}
+
+// ---------------------------------------------------------------- render
+let last = performance.now();
+let uiTick = 0;
+
+function frame(t) {
+  const dt = Math.min(0.1, (t - last) / 1000);
+  last = t;
+  const now = clock();
+  tracker.step(now, dt);
+  traffic.step(dt, now);
+  const planes = tracker.list();
+
+  if (state.follow && state.selected) {
+    const p = planes.find((q) => q.hex === state.selected);
+    if (p) {
+      cam.cx += (p.x - cam.cx) * Math.min(1, dt * 3);
+      cam.cy += (p.y - cam.cy) * Math.min(1, dt * 3);
+    } else state.follow = false;
+  }
+
+  const tn = tint(now);
+  const env = { time: t, night: tn.night };
+  const view = viewBounds(400);
+
+  // World layer.
+  wctx.setTransform(cam.dpr, 0, 0, cam.dpr, 0, 0);
+  wctx.fillStyle = "#6e9a4a";
+  wctx.fillRect(0, 0, cam.width, cam.height);
+  drawGround(wctx, cam, env);
+
+  const sprites = [...sceneSprites(cam, env, view), ...traffic.sprites(cam, view, env)];
+  const ground = planes.filter((p) => p.onGround || p.z < 30);
+  const air = planes.filter((p) => !(p.onGround || p.z < 30)).sort((a, b) => a.z - b.z);
+  screenPlanes = [];
+  for (const p of ground) {
+    sprites.push({
+      depth: p.x + p.y + 20,
+      draw: (ctx) => screenPlanes.push({ p, ...drawPlane(ctx, cam, p, { time: t, night: env.night, selected: p.hex === state.selected }) }),
+    });
+  }
+  sprites.sort((a, b) => a.depth - b.depth);
+  for (const s of sprites) s.draw(wctx);
+  for (const p of air) {
+    if (!view.contains(p.x, p.y, 3000)) continue;
+    screenPlanes.push({ p, ...drawPlane(wctx, cam, p, { time: t, night: env.night, selected: p.hex === state.selected }) });
+  }
+
+  if (tn.c) {
+    wctx.globalCompositeOperation = "multiply";
+    wctx.fillStyle = tn.c;
+    wctx.fillRect(0, 0, cam.width, cam.height);
+    wctx.globalCompositeOperation = "source-over";
+    if (tn.night) drawNightGlow(wctx, view);
+  }
+  if (state.rain ?? autoRain(now)) drawRain(wctx, dt);
+
+  drawOverlay(planes, sprites, env, now);
+
+  if (metro && (uiTick % 3 === 0 || state.mouse)) {
+    const mc = $("metro");
+    const r = mc.getBoundingClientRect();
+    const mouse = lastMetroMouse && lastMetroMouse.t > now - 5000 ? { x: lastMetroMouse.x - r.left, y: lastMetroMouse.y - r.top } : null;
+    const n = metro.draw(mc, now, mouse);
+    $("metro-count").textContent = n ? `${n} trains running` : "no trains running (service 05:00–23:00)";
+  }
+  if (uiTick++ % 30 === 0) updateUI(planes, now);
+  requestAnimationFrame(frame);
+}
+
+let lastMetroMouse = null;
+$("metro").addEventListener("pointermove", (e) => (lastMetroMouse = { x: e.clientX, y: e.clientY, t: clock() }));
+$("metro").addEventListener("pointerleave", () => (lastMetroMouse = null));
+
+function drawNightGlow(ctx, view) {
+  ctx.globalCompositeOperation = "lighter";
+  for (const r of RUNWAYS) {
+    for (let x = r.x0; x <= r.x1; x += 120) {
+      for (const y of [r.y - r.width / 2 - 4, r.y + r.width / 2 + 4]) {
+        if (!view.contains(x, y)) continue;
+        const q = project(cam, x, y, 0);
+        ctx.fillStyle = "rgba(255,230,150,0.55)";
+        ctx.fillRect(q.sx - 1, q.sy - 1, 2.5, 2.5);
+      }
+    }
+  }
+  ctx.globalCompositeOperation = "source-over";
+}
+
+function drawRain(ctx, dt) {
+  const target = Math.round((cam.width * cam.height) / 2500);
+  while (raindrops.length < target) raindrops.push({ x: Math.random() * cam.width, y: Math.random() * cam.height, v: 400 + Math.random() * 300 });
+  raindrops.length = Math.min(raindrops.length, target);
+  ctx.strokeStyle = "rgba(200,215,235,0.45)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (const d of raindrops) {
+    d.y += d.v * dt;
+    d.x -= d.v * dt * 0.15;
+    if (d.y > cam.height) {
+      d.y = -10;
+      d.x = Math.random() * (cam.width + 100);
+    }
+    ctx.moveTo(d.x, d.y);
+    ctx.lineTo(d.x + 2, d.y - 9);
+  }
+  ctx.stroke();
+  ctx.fillStyle = "rgba(60,70,90,0.12)";
+  ctx.fillRect(0, 0, cam.width, cam.height);
+}
+
+function label(ctx, sx, sy, text, sub, opts = {}) {
+  ctx.font = `${opts.bold ? "600 " : ""}12px ui-monospace, Menlo, monospace`;
+  const w = Math.max(ctx.measureText(text).width, sub ? (ctx.font = "10px ui-monospace, Menlo, monospace", ctx.measureText(sub).width) : 0) + 10;
+  const h = sub ? 30 : 18;
+  ctx.fillStyle = opts.bg || "rgba(12,15,20,0.78)";
+  ctx.fillRect(sx - w / 2, sy - h - 6, w, h);
+  ctx.fillStyle = opts.color || "#f2f5f8";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.font = `${opts.bold ? "600 " : ""}12px ui-monospace, Menlo, monospace`;
+  ctx.fillText(text, sx, sy - h - 3);
+  if (sub) {
+    ctx.fillStyle = "#aab4c0";
+    ctx.font = "10px ui-monospace, Menlo, monospace";
+    ctx.fillText(sub, sx, sy - h + 12);
+  }
+}
+
+function drawOverlay(planes, sprites, env, now) {
+  const dpr = Number(overlay.dataset.dpr) || 1;
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  octx.clearRect(0, 0, cam.width, cam.height);
+
+  for (const l of LABELS) {
+    if (cam.zoom < l.minZoom) continue;
+    const q = project(cam, l.x, l.y, l.z || 0);
+    if (q.sx < -200 || q.sy < -50 || q.sx > cam.width + 200 || q.sy > cam.height + 50) continue;
+    label(octx, q.sx, q.sy, l.text, l.sub);
+  }
+  for (const s of sprites) {
+    if (!s.label) continue;
+    const q = project(cam, s.label.x, s.label.y, 0);
+    label(octx, q.sx, q.sy - 6, s.label.text);
+  }
+  for (const h of traffic.honks) {
+    const q = project(cam, h.x, h.y, 0);
+    octx.globalAlpha = 1 - h.t / 1.2;
+    octx.fillStyle = "#ffe066";
+    octx.font = "bold 11px ui-monospace, Menlo, monospace";
+    octx.textAlign = "center";
+    octx.fillText("PAAM!", q.sx, q.sy - 14 - h.t * 14);
+    octx.globalAlpha = 1;
+  }
+
+  // Callsign tags: always for the selected/hovered plane, others when zoomed in.
+  const hover = state.mouse ? planeAt(state.mouse.x, state.mouse.y) : null;
+  state.hoverHex = hover?.hex || null;
+  for (const sp of screenPlanes) {
+    const p = sp.p;
+    const show = p.hex === state.selected || p.hex === state.hoverHex || cam.zoom > 2.2 || (!p.onGround && p.z < 1500 && cam.zoom > 1.1);
+    if (!show || !p.callsign) continue;
+    const liv = airlineFor(p.callsign);
+    octx.font = "600 11px ui-monospace, Menlo, monospace";
+    const w = octx.measureText(p.callsign).width + 10;
+    octx.fillStyle = liv.tail;
+    octx.fillRect(sp.sx + 10, sp.sy - 22, w, 15);
+    octx.fillStyle = "#fff";
+    octx.textAlign = "left";
+    octx.textBaseline = "middle";
+    octx.fillText(p.callsign, sp.sx + 15, sp.sy - 14.5);
+    octx.strokeStyle = "rgba(255,255,255,0.5)";
+    octx.beginPath();
+    octx.moveTo(sp.sx + 3, sp.sy - 3);
+    octx.lineTo(sp.sx + 10, sp.sy - 9);
+    octx.stroke();
+  }
+
+  // Edge markers for arrivals/departures that are off-screen but close.
+  for (const p of planes) {
+    if (Math.hypot(p.x, p.y) > 45000 || p.altFt > 20000) continue;
+    const m = edgeMarker(cam, p);
+    if (!m) continue;
+    octx.save();
+    octx.translate(m.sx, m.sy);
+    octx.rotate(m.angle);
+    octx.fillStyle = airlineFor(p.callsign).tail;
+    octx.beginPath();
+    octx.moveTo(8, 0);
+    octx.lineTo(-5, -5);
+    octx.lineTo(-5, 5);
+    octx.closePath();
+    octx.fill();
+    octx.restore();
+  }
+
+  // Tooltip.
+  const tp = hover || (state.selected && planes.find((p) => p.hex === state.selected));
+  if (tp) {
+    const sp = screenPlanes.find((q) => q.p.hex === tp.hex);
+    if (sp) showTooltip(tp, sp);
+    else tooltip.hidden = true;
+  } else tooltip.hidden = true;
+}
+
+function fmt(n, d = 0) {
+  return Number(n).toLocaleString("en-IN", { maximumFractionDigits: d });
+}
+
+function showTooltip(p, sp) {
+  const liv = airlineFor(p.callsign);
+  const alt = p.onGround ? "on the ground" : `${fmt(Math.round(p.altFt / 100) * 100)} ft`;
+  const vs = p.vrate ? ` ${p.vrate > 0 ? "↑" : "↓"}${fmt(Math.abs(p.vrate))} fpm` : "";
+  tooltip.innerHTML = `
+    <div class="t-cs" style="color:${liv.tail === "#ffffff" ? "#fff" : "inherit"}">${esc(p.callsign || p.hex.toUpperCase())}</div>
+    <div class="t-row">${esc(liv.name || "Unknown operator")}${p.type ? " · <b>" + esc(p.type) + "</b>" : ""}${p.reg ? " · " + esc(p.reg) : ""}</div>
+    <div class="t-row">${esc(phaseOf(p))} · <b>${alt}</b>${vs}</div>
+    <div class="t-row"><b>${fmt(p.gs)} kt</b> · track ${fmt(p.track)}° · ${fmt(Math.hypot(p.x, p.y) / 1000, 1)} km from BLR</div>`;
+  tooltip.hidden = false;
+  const x = Math.min(cam.width - tooltip.offsetWidth - 8, sp.sx + 18);
+  const y = Math.max(8, sp.sy - tooltip.offsetHeight - 26);
+  tooltip.style.left = x + "px";
+  tooltip.style.top = y + "px";
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+function updateUI(planes, now) {
+  const p = istParts(now);
+  $("clock").textContent = `${String(p.hours).padStart(2, "0")}:${String(p.minutes).padStart(2, "0")} IST`;
+  const badge = $("mode");
+  badge.className = "badge " + (state.mode === "live" ? "live" : state.mode === "sim" ? "sim" : "");
+  badge.textContent = state.mode === "live" ? "live" : state.mode === "sim" ? "simulated" : "connecting…";
+  badge.title = state.mode === "sim" ? `Live feed unavailable${state.error ? ": " + state.error : ""}. Showing a simulation. Press S to toggle.` : "Live ADS-B via adsb.lol";
+
+  const phases = planes.map((q) => phaseOf(q));
+  const count = (f) => phases.filter(f).length;
+  $("stats").innerHTML = `<b>${planes.length}</b> aircraft · <b>${count((x) => x === "Arriving")}</b> arriving · <b>${count((x) => x === "Departing" || x === "Takeoff roll")}</b> departing · <b>${count((x) => x === "Parked" || x === "Taxiing" || x.endsWith("roll"))}</b> on the ground`;
+
+  const list = planes
+    .map((q) => ({ q, d: Math.hypot(q.x, q.y) }))
+    .sort((a, b) => a.d - b.d)
+    .slice(0, 25);
+  const ol = $("flights");
+  ol.innerHTML = list
+    .map(({ q, d }) => {
+      const liv = airlineFor(q.callsign);
+      return `<li data-hex="${esc(q.hex)}" class="${q.hex === state.selected ? "sel" : ""}">
+        <span class="dot" style="background:${liv.tail}"></span>
+        <span class="cs">${esc(q.callsign || q.hex.toUpperCase())} <span class="ph">${esc(q.type)}</span></span>
+        <span class="ph">${esc(phaseOf(q))}</span>
+        <span class="meta">${esc(liv.name || "—")} · ${q.onGround ? "on ground" : fmt(Math.round(q.altFt / 100) * 100) + " ft"} · ${fmt(d / 1000, 1)} km</span>
+      </li>`;
+    })
+    .join("") || `<li><span></span><span class="meta">No aircraft right now. Even Silk Board is quieter.</span></li>`;
+}
+
+$("flights").addEventListener("click", (e) => {
+  const li = e.target.closest("li[data-hex]");
+  if (li) select(li.dataset.hex);
+});
+
+// Expose a little for tests and the curious.
+window.tinyBLR = { cam, tracker, state, traffic };
+requestAnimationFrame(frame);

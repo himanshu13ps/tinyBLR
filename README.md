@@ -1,0 +1,121 @@
+# tinyBLR
+
+A tiny live replica of Bengaluru: real planes landing and taking off at
+Kempegowda International Airport, Namma Metro trains running across the city,
+autos, Vayu Vajra buses, a cow that stops traffic, and a Silk Board junction
+that never moves.
+
+![tinyBLR](docs/screenshot.png)
+
+Inspired by [Tiny SFO](https://tinysfo.com/).
+
+## What's real and what isn't
+
+| Layer | Source | Live? |
+|---|---|---|
+| ✈️ Aircraft at and around BLR | [adsb.lol](https://adsb.lol) community ADS-B feed (ODbL), 40 nm around VOBL | **Live**, polled every 5 s |
+| 🚇 Namma Metro (Purple, Green, Yellow) | BMRCL station order and typical headways | Simulated from the timetable (BMRCL publishes no live train positions) |
+| 🚌🛺 Road traffic | A small car-following model | Simulated (no open live traffic data exists) |
+| 🛬 Airport layout | Hand-drawn, roughly to scale | Static |
+
+If the live feed is down or unreachable, the page says **SIMULATED** and shows
+a believable schedule of arrivals and departures instead. Every viewer sees the
+same simulated sky because it is derived from the clock.
+
+## Run it
+
+You need Rust (any recent stable) and `curl` on the PATH.
+
+```sh
+cargo run --release
+# open http://localhost:8080
+```
+
+That's it: no dependencies, no `npm install`, no build step for the front end.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TINYBLR_PORT` | `8080` | Port to listen on |
+| `TINYBLR_WEB_ROOT` | `web` | Directory with the front end |
+| `TINYBLR_OFFLINE` | unset | `1` = never call upstream; clients simulate |
+| `TINYBLR_SOURCE_URL` | adsb.lol v2 around KIA | Any endpoint in adsb.lol / ADSBExchange v2 format (also `file://` for testing) |
+| `TINYBLR_RADIUS_NM` | `40` | Radius around KIA |
+| `TINYBLR_POLL_SECS` | `5` | Upstream poll interval (min 2) |
+
+The server polls upstream **once for all viewers** and serves the cached
+document at `/api/flights`, so traffic to adsb.lol stays at one request every
+few seconds however many people are watching. `/api/health` reports poll
+counts and the last error.
+
+### Static hosting only
+
+`web/` also works on its own (GitHub Pages, Netlify, `python3 -m http.server`):
+without the Rust server it can't reach `/api/flights`, so it runs the
+simulation.
+
+### URL parameters and keys
+
+- `?at=09:15` shows the scene at that IST time (simulated): rush hour, metro
+  peaks, night.
+- `?sim=1` forces the simulation, `?night=1` / `?night=0`, `?rain=1`, `?pixel=0`
+  turns off the chunky pixel rendering.
+- Keys: <kbd>P</kbd> pixels, <kbd>R</kbd> rain, <kbd>N</kbd> night,
+  <kbd>S</kbd> live/sim, <kbd>+</kbd>/<kbd>-</kbd> zoom, <kbd>Esc</kbd> stop following.
+- Click a plane (or a row in the list) to follow it.
+
+## Real metro timetables
+
+`web/data/metro.json` is a hand-written approximation. To use real timetables,
+download BMRCL's GTFS (DULT's Transport Data Hub, or the community feed at
+[Vonter/bmrcl-gtfs](https://github.com/Vonter/bmrcl-gtfs)) and run:
+
+```sh
+python3 scripts/gtfs_to_metro.py bmrcl.zip > web/data/metro.json
+```
+
+## Tests
+
+```sh
+cargo test                                         # server
+npm test                                           # front end (node:test, no deps)
+python3 -m unittest discover -s scripts -p "test_*.py"   # GTFS converter
+```
+
+To try the live path without network access:
+
+```sh
+TINYBLR_SOURCE_URL="file://$PWD/tests/fixtures/adsb-sample.json" cargo run
+```
+
+## Layout
+
+```
+src/main.rs        server: static files + /api/flights + /api/health
+src/upstream.rs    shared poller, cache, JSON sanity check
+src/http.rs        a very small HTTP/1.1 server (GET/HEAD, path-traversal safe)
+web/js/geo.js      coordinates, iso projection, airport layout
+web/js/flights.js  ADS-B normalising, airline liveries, smoothing/dead-reckoning
+web/js/sim.js      deterministic simulated arrivals/departures/overflights
+web/js/scene.js    the airfield, roads, trees, houses, labels
+web/js/traffic.js  autos, cabs, buses, the cow, Silk Board
+web/js/planes.js   aircraft rendering
+web/js/metro.js    Namma Metro schedule simulation and panel
+web/js/main.js     camera, input, render loop, UI
+```
+
+## Known gaps / ideas
+
+- The airport layout is an artist's impression. Calibrate `RUNWAYS` in
+  `web/js/geo.js` against OpenStreetMap so live planes land exactly on the
+  painted runways. (Ground rolls are already snapped to the centreline.)
+- Live BMTC bus positions if/when BMTC publishes GTFS-Realtime openly.
+- Real road geometry from OpenStreetMap; more of the city (MG Road, Cubbon
+  Park, Majestic).
+- Feeding adsb.lol from a receiver near the airport improves low-altitude
+  coverage (and gets you an API key if they start requiring one).
+
+## Credits and licences
+
+Code: MIT. Flight data © adsb.lol contributors, ODbL, when live. Metro station
+names from BMRCL. Not affiliated with BIAL, BMRCL or BMTC. Not for navigation,
+obviously.

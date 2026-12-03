@@ -1,0 +1,9 @@
+{
+  "name": "tinyblr-web",
+  "private": true,
+  "type": "module",
+  "description": "Front end for tinyBLR. No dependencies and no build step: the browser loads web/ as-is.",
+  "scripts": {
+    "test": "node --test web/test/*.test.mjs"
+  }
+}

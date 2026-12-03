@@ -1,0 +1,15 @@
+[package]
+name = "tinyblr"
+version = "0.1.0"
+edition = "2021"
+description = "A tiny live replica of Bengaluru: live planes at KIA, Namma Metro, and a lot of autos."
+license = "MIT"
+
+# Deliberately zero dependencies: std only. Upstream HTTPS is fetched with the
+# system `curl` binary so the server stays a single small static-ish binary.
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
