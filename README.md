@@ -47,11 +47,17 @@ document at `/api/flights`, so traffic to adsb.lol stays at one request every
 few seconds however many people are watching. `/api/health` reports poll
 counts and the last error.
 
-### Static hosting only
+### Static hosting (GitHub Pages)
 
-`web/` also works on its own (GitHub Pages, Netlify, `python3 -m http.server`):
-without the Rust server it can't reach `/api/flights`, so it runs the
-simulation.
+`web/` also works on its own. `.github/workflows/pages.yml` publishes it to
+GitHub Pages on every push to `main` (one-time setup: Settings → Pages →
+Source: **GitHub Actions**).
+
+Without the Rust server there is no `/api/flights`, so the page asks adsb.lol
+directly from the viewer's browser (every 10 s). If the browser blocks that
+(CORS) or the feed is down, it falls back to the simulation. The Rust server
+is still the better option for a busy launch day, because it makes one upstream
+request for everyone.
 
 ### URL parameters and keys
 

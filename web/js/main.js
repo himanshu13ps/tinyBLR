@@ -64,8 +64,36 @@ async function poll() {
   } catch (e) {
     state.error = String(e.message || e);
   }
+  // No server (e.g. GitHub Pages): try adsb.lol straight from the browser.
+  // Each viewer polls upstream themselves here, so go easy: every 10 s.
+  if (direct.ok !== false && clock() - direct.last >= 10_000) {
+    direct.last = clock();
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 6000);
+      const res = await fetch(DIRECT_URL, { signal: ctl.signal, cache: "no-store" });
+      clearTimeout(timer);
+      const doc = await res.json();
+      if (res.ok && Array.isArray(doc.ac)) {
+        direct.ok = true;
+        state.mode = "live";
+        state.lastLive = clock();
+        tracker.update(doc.ac, clock());
+        return;
+      }
+    } catch (e) {
+      // Blocked (CORS) or down: stop trying for this page load unless it worked before.
+      if (direct.ok !== true) direct.ok = false;
+      state.error = "direct feed: " + String(e.message || e);
+    }
+  } else if (direct.ok === true && clock() - state.lastLive < 30_000) {
+    return; // between direct polls: keep coasting on the last live data
+  }
   useSim();
 }
+
+const DIRECT_URL = "https://api.adsb.lol/v2/lat/13.1979/lon/77.7063/dist/40";
+const direct = { ok: null, last: 0 };
 
 function useSim() {
   if (state.mode === "live" && clock() - state.lastLive < 30_000) return; // brief blip: keep coasting
