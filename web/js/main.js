@@ -48,52 +48,39 @@ let LABELS = [];
 let raindrops = [];
 
 // ---------------------------------------------------------------- data feed
+// The page asks a tinyBLR server for flights: the one that served it if there
+// is one (same origin), otherwise the public one on Fly.io (e.g. when the page
+// is on GitHub Pages). The server polls adsb.lol once for every viewer.
+// Browsers can't read adsb.lol directly: it sends no CORS header.
+const FEEDS = ["api/flights", "https://tinyblr.fly.dev/api/flights"];
+const feed = { i: 0 };
+
 async function poll() {
   if (state.forceSim) return useSim();
-  try {
-    const res = await fetch("api/flights", { cache: "no-store" });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const doc = await res.json();
-    if (doc.mode === "live" && Array.isArray(doc.data?.ac)) {
-      state.mode = "live";
-      state.lastLive = clock();
-      tracker.update(doc.data.ac, clock() - (doc.age_ms || 0));
-      return;
-    }
-    state.error = doc.error || "";
-  } catch (e) {
-    state.error = String(e.message || e);
-  }
-  // No server (e.g. GitHub Pages): try adsb.lol straight from the browser.
-  // Each viewer polls upstream themselves here, so go easy: every 10 s.
-  if (direct.ok !== false && clock() - direct.last >= 10_000) {
-    direct.last = clock();
+  for (let tries = 0; tries < FEEDS.length; tries++) {
     try {
       const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), 6000);
-      const res = await fetch(DIRECT_URL, { signal: ctl.signal, cache: "no-store" });
+      const timer = setTimeout(() => ctl.abort(), 8000);
+      const res = await fetch(FEEDS[feed.i], { cache: "no-store", signal: ctl.signal });
       clearTimeout(timer);
+      if (!res.ok) throw new Error("HTTP " + res.status);
       const doc = await res.json();
-      if (res.ok && Array.isArray(doc.ac)) {
-        direct.ok = true;
+      if (doc.mode === "live" && Array.isArray(doc.data?.ac)) {
         state.mode = "live";
         state.lastLive = clock();
-        tracker.update(doc.ac, clock());
+        tracker.update(doc.data.ac, clock() - (doc.age_ms || 0));
         return;
       }
+      // A server answered but has no live data (upstream down): don't hop.
+      state.error = doc.error || "no live data";
+      return useSim();
     } catch (e) {
-      // Blocked (CORS) or down: stop trying for this page load unless it worked before.
-      if (direct.ok !== true) direct.ok = false;
-      state.error = "direct feed: " + String(e.message || e);
+      state.error = String(e.message || e);
+      feed.i = (feed.i + 1) % FEEDS.length; // try the next server
     }
-  } else if (direct.ok === true && clock() - state.lastLive < 30_000) {
-    return; // between direct polls: keep coasting on the last live data
   }
   useSim();
 }
-
-const DIRECT_URL = "https://api.adsb.lol/v2/lat/13.1979/lon/77.7063/dist/40";
-const direct = { ok: null, last: 0 };
 
 function useSim() {
   if (state.mode === "live" && clock() - state.lastLive < 30_000) return; // brief blip: keep coasting

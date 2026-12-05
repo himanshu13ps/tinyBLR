@@ -12,7 +12,7 @@ Inspired by [Tiny SFO](https://tinysfo.com/).
 
 | Layer | Source | Live? |
 |---|---|---|
-| ✈️ Aircraft at and around BLR | [adsb.lol](https://adsb.lol) community ADS-B feed (ODbL), 40 nm around VOBL | **Live**, polled every 5 s |
+| ✈️ Aircraft at and around BLR | [adsb.lol](https://adsb.lol) community ADS-B feed (ODbL), with [adsb.fi](https://adsb.fi) as fallback; 40 nm around VOBL | **Live**, polled every 5 s |
 | 🛬 Airport layout | [OpenStreetMap](https://www.openstreetmap.org/) (ODbL): runways, taxiways, aprons, T1, T2, jet bridges, cargo area, tower, roads, lakes | Static, regenerated with a script |
 | 🚕 Road traffic | A small car-following model on the real terminal approach roads | Simulated (no open live traffic data exists) |
 
@@ -36,7 +36,7 @@ That's it: no dependencies, no `npm install`, no build step for the front end.
 | `TINYBLR_PORT` | `8080` | Port to listen on |
 | `TINYBLR_WEB_ROOT` | `web` | Directory with the front end |
 | `TINYBLR_OFFLINE` | unset | `1` = never call upstream; clients simulate |
-| `TINYBLR_SOURCE_URL` | adsb.lol v2 around KIA | Any endpoint in adsb.lol / ADSBExchange v2 format (also `file://` for testing) |
+| `TINYBLR_SOURCE_URL` | adsb.lol, then adsb.fi, around KIA | Use only this endpoint (adsb.lol / adsb.fi / ADSBExchange v2 format; also `file://` for testing) |
 | `TINYBLR_RADIUS_NM` | `40` | Radius around KIA |
 | `TINYBLR_POLL_SECS` | `5` | Upstream poll interval (min 2) |
 
@@ -45,17 +45,30 @@ document at `/api/flights`, so traffic to adsb.lol stays at one request every
 few seconds however many people are watching. `/api/health` reports poll
 counts and the last error.
 
+### Deploy to Fly.io
+
+`fly.toml` and `.github/workflows/fly.yml` deploy the server (with the front
+end) to `https://tinyblr.fly.dev` on every push to `main`. One-time setup:
+
+1. Create a token in the Fly.io dashboard (Account → Access Tokens, an
+   organization token for your personal org), or with `fly tokens create org`.
+2. Add it to the GitHub repo as the Actions secret `FLY_API_TOKEN`
+   (Settings → Secrets and variables → Actions).
+3. Run the **fly** workflow (Actions tab → fly → Run workflow), or push to
+   `main`. The first run creates the app.
+
+The machine sleeps when nobody is watching and wakes on the next request.
+
 ### Static hosting (GitHub Pages)
 
 `web/` also works on its own. `.github/workflows/pages.yml` publishes it to
 GitHub Pages on every push to `main` (one-time setup: Settings → Pages →
 Source: **GitHub Actions**).
 
-Without the Rust server there is no `/api/flights`, so the page asks adsb.lol
-directly from the viewer's browser (every 10 s). If the browser blocks that
-(CORS) or the feed is down, it falls back to the simulation. The Rust server
-is still the better option for a busy launch day, because it makes one upstream
-request for everyone.
+Without a server of its own, the page asks the Fly.io server
+(`https://tinyblr.fly.dev/api/flights`, which allows cross-origin reads) for
+flights. Browsers can't read adsb.lol directly because it sends no CORS
+header. If neither works, it falls back to the simulation.
 
 ### URL parameters and keys
 

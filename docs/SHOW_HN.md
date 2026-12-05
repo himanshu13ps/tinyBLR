@@ -41,6 +41,6 @@ Code (MIT): https://github.com/himanshu13ps/tinyBLR
 
 ## Posting checklist
 
-- [ ] Deploy (any VM or container host; the binary needs `curl`). Check that `/api/health` shows `has_data: true`.
+- [ ] Deploy to Fly.io (README "Deploy to Fly.io"). Check that https://tinyblr.fly.dev/api/health shows `has_data: true`.
 - [ ] Post Tuesday–Thursday, ~8–10am US Eastern (6:30–8:30pm IST).
 - [ ] Stay in the comments for the first 2–3 hours.

@@ -137,14 +137,7 @@ where
         Some(req) if req.method == "GET" || req.method == "HEAD" => (handler(&req), req.method == "HEAD"),
         Some(_) => (Response::text(405, "method not allowed"), false),
     };
-    let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        resp.status,
-        reason(resp.status),
-        resp.content_type,
-        resp.body.len(),
-        resp.cache
-    );
+    let header = response_head(&resp);
     let _ = stream.write_all(header.as_bytes());
     if !head_only {
         let _ = stream.write_all(&resp.body);
@@ -152,9 +145,32 @@ where
     let _ = stream.flush();
 }
 
+/// Status line and headers. JSON API responses may be read by pages on other
+/// origins (e.g. the GitHub Pages copy of the front end), so they allow CORS.
+pub fn response_head(resp: &Response) -> String {
+    let cors = if resp.content_type == "application/json" { "Access-Control-Allow-Origin: *\r\n" } else { "" };
+    format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\n{}X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        resp.status,
+        reason(resp.status),
+        resp.content_type,
+        resp.body.len(),
+        resp.cache,
+        cors
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_responses_allow_cross_origin_reads() {
+        let api = response_head(&Response::json("{}".into()));
+        assert!(api.contains("Access-Control-Allow-Origin: *\r\n"));
+        let text = response_head(&Response::text(404, "nope"));
+        assert!(!text.contains("Access-Control"));
+    }
 
     #[test]
     fn parses_request_line_and_drops_query() {

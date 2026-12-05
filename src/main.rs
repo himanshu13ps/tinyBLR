@@ -4,7 +4,8 @@
 //!   TINYBLR_PORT        port to listen on (default 8080)
 //!   TINYBLR_WEB_ROOT    directory with index.html (default ./web)
 //!   TINYBLR_OFFLINE=1   never call upstream; clients run the built-in simulation
-//!   TINYBLR_SOURCE_URL  override the ADS-B endpoint (adsb.lol v2 format)
+//!   TINYBLR_SOURCE_URL  use only this ADS-B endpoint (adsb.lol/adsb.fi v2 format)
+//!                       instead of adsb.lol with adsb.fi as fallback
 //!   TINYBLR_RADIUS_NM   radius around KIA to fetch (default 40)
 //!   TINYBLR_POLL_SECS   poll interval (default 5, min 2)
 
@@ -35,7 +36,8 @@ fn main() {
         cache.store_err("server started with TINYBLR_OFFLINE=1".into());
         println!("[tinyblr] offline mode: clients will simulate flights");
     } else {
-        println!("[tinyblr] polling {} every {:?}", cfg.url, cfg.interval);
+        let names: Vec<&str> = cfg.sources.iter().map(|s| s.name.as_str()).collect();
+        println!("[tinyblr] polling {} every {:?}", names.join(", then "), cfg.interval);
         upstream::spawn_poller(cfg.clone(), cache.clone());
     }
 

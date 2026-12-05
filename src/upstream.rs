@@ -1,5 +1,7 @@
-//! Polls the ADS-B aggregator once for everyone and caches the answer, so a
+//! Polls an ADS-B aggregator once for everyone and caches the answer, so a
 //! thousand viewers still mean one upstream request every few seconds.
+//! adsb.lol is the primary feed; adsb.fi is a fallback when it is down or
+//! rate-limits us.
 
 use std::process::Command;
 use std::sync::{Arc, RwLock};
@@ -10,9 +12,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const KIA_LAT: f64 = 13.1979;
 pub const KIA_LON: f64 = 77.7063;
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub name: String,
+    pub url: String,
+}
+
 #[derive(Clone)]
 pub struct Config {
-    pub url: String,
+    /// Feeds in order of preference.
+    pub sources: Vec<Source>,
     pub interval: Duration,
     /// Data older than this is reported as unavailable (client falls back to sim).
     pub max_age: Duration,
@@ -21,17 +30,28 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Self {
         let radius_nm: u32 = std::env::var("TINYBLR_RADIUS_NM").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
-        let url = std::env::var("TINYBLR_SOURCE_URL").unwrap_or_else(|_| {
-            format!("https://api.adsb.lol/v2/lat/{KIA_LAT}/lon/{KIA_LON}/dist/{radius_nm}")
-        });
+        let sources = match std::env::var("TINYBLR_SOURCE_URL") {
+            Ok(url) => vec![Source { name: "custom".into(), url }],
+            Err(_) => vec![
+                Source {
+                    name: "adsb.lol (ODbL)".into(),
+                    url: format!("https://api.adsb.lol/v2/lat/{KIA_LAT}/lon/{KIA_LON}/dist/{radius_nm}"),
+                },
+                Source {
+                    name: "adsb.fi".into(),
+                    url: format!("https://opendata.adsb.fi/api/v2/lat/{KIA_LAT}/lon/{KIA_LON}/dist/{radius_nm}"),
+                },
+            ],
+        };
         let secs: u64 = std::env::var("TINYBLR_POLL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(5).max(2);
-        Config { url, interval: Duration::from_secs(secs), max_age: Duration::from_secs(60) }
+        Config { sources, interval: Duration::from_secs(secs), max_age: Duration::from_secs(60) }
     }
 }
 
 #[derive(Default)]
 struct Snapshot {
     body: Option<String>,
+    source: String,
     fetched_unix_ms: u128,
     fetched_at: Option<Instant>,
     last_error: Option<String>,
@@ -43,9 +63,10 @@ struct Snapshot {
 pub struct Cache(Arc<RwLock<Snapshot>>);
 
 impl Cache {
-    pub fn store_ok(&self, body: String) {
+    pub fn store_ok(&self, body: String, source: &str) {
         let mut s = self.0.write().unwrap();
         s.body = Some(body);
+        s.source = source.to_string();
         s.fetched_unix_ms = now_unix_ms();
         s.fetched_at = Some(Instant::now());
         s.last_error = None;
@@ -64,7 +85,8 @@ impl Cache {
         let s = self.0.read().unwrap();
         match (&s.body, s.fetched_at) {
             (Some(body), Some(at)) if at.elapsed() <= max_age => format!(
-                "{{\"mode\":\"live\",\"source\":\"adsb.lol (ODbL)\",\"fetched\":{},\"age_ms\":{},\"data\":{}}}",
+                "{{\"mode\":\"live\",\"source\":{},\"fetched\":{},\"age_ms\":{},\"data\":{}}}",
+                json_string(&s.source),
                 s.fetched_unix_ms,
                 at.elapsed().as_millis(),
                 body
@@ -79,10 +101,11 @@ impl Cache {
     pub fn health_json(&self) -> String {
         let s = self.0.read().unwrap();
         format!(
-            "{{\"ok\":true,\"polls\":{},\"failures\":{},\"has_data\":{},\"last_error\":{}}}",
+            "{{\"ok\":true,\"polls\":{},\"failures\":{},\"has_data\":{},\"source\":{},\"last_error\":{}}}",
             s.polls,
             s.failures,
             s.body.is_some(),
+            json_string(&s.source),
             s.last_error.as_deref().map(json_string).unwrap_or_else(|| "null".into())
         )
     }
@@ -145,6 +168,15 @@ pub fn looks_like_adsb_json(body: &str) -> bool {
     depth == 0 && !in_str
 }
 
+/// adsb.fi names the aircraft array "aircraft"; adsb.lol (and the front end)
+/// call it "ac". Rename it so every source looks the same downstream.
+pub fn normalize(body: String) -> String {
+    if body.contains("\"ac\"") || !body.contains("\"aircraft\":") {
+        return body;
+    }
+    body.replacen("\"aircraft\":", "\"ac\":", 1)
+}
+
 fn fetch(url: &str) -> Result<String, String> {
     let out = Command::new("curl")
         .args(["-sS", "--fail", "--compressed", "--max-time", "8", "--max-filesize", "8000000"])
@@ -156,7 +188,7 @@ fn fetch(url: &str) -> Result<String, String> {
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if msg.is_empty() { format!("curl exited with {}", out.status) } else { msg });
     }
-    let body = String::from_utf8(out.stdout).map_err(|_| "upstream sent non-UTF-8".to_string())?;
+    let body = normalize(String::from_utf8(out.stdout).map_err(|_| "upstream sent non-UTF-8".to_string())?);
     if looks_like_adsb_json(&body) {
         Ok(body)
     } else {
@@ -164,20 +196,48 @@ fn fetch(url: &str) -> Result<String, String> {
     }
 }
 
+/// Which source to try first on poll number `poll`: stick with the one that
+/// last worked, but go back to the preferred one every `retry_every` polls.
+pub fn first_choice(current: usize, poll: u64, retry_every: u64) -> usize {
+    if current != 0 && poll % retry_every == 0 {
+        0
+    } else {
+        current
+    }
+}
+
 pub fn spawn_poller(cfg: Config, cache: Cache) {
     thread::spawn(move || {
         let mut backoff = cfg.interval;
-        loop {
-            match fetch(&cfg.url) {
-                Ok(body) => {
-                    cache.store_ok(body);
-                    backoff = cfg.interval;
+        let mut current = 0usize;
+        let n = cfg.sources.len();
+        for poll in 1u64.. {
+            let start = first_choice(current, poll, 60);
+            let mut errors = Vec::new();
+            let mut ok = false;
+            for k in 0..n {
+                let i = (start + k) % n;
+                let src = &cfg.sources[i];
+                match fetch(&src.url) {
+                    Ok(body) => {
+                        if i != current {
+                            println!("[tinyblr] now using {}", src.name);
+                        }
+                        cache.store_ok(body, &src.name);
+                        current = i;
+                        ok = true;
+                        break;
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", src.name)),
                 }
-                Err(e) => {
-                    eprintln!("[tinyblr] upstream error: {e}");
-                    cache.store_err(e);
-                    backoff = (backoff * 2).min(Duration::from_secs(120));
-                }
+            }
+            if ok {
+                backoff = cfg.interval;
+            } else {
+                let e = errors.join("; ");
+                eprintln!("[tinyblr] upstream error: {e}");
+                cache.store_err(e);
+                backoff = (backoff * 2).min(Duration::from_secs(120));
             }
             thread::sleep(backoff);
         }
@@ -204,13 +264,30 @@ mod tests {
         assert!(c.flights_json(Duration::from_secs(60)).starts_with("{\"mode\":\"unavailable\""));
         c.store_err("boom \"quoted\"".into());
         assert!(c.flights_json(Duration::from_secs(60)).contains("boom \\\"quoted\\\""));
-        c.store_ok(r#"{"ac":[]}"#.into());
+        c.store_ok(r#"{"ac":[]}"#.into(), "adsb.fi");
         let j = c.flights_json(Duration::from_secs(60));
         assert!(j.starts_with("{\"mode\":\"live\""));
         assert!(j.ends_with("\"data\":{\"ac\":[]}}"));
+        assert!(j.contains("\"source\":\"adsb.fi\""));
         // Expired data falls back to unavailable.
         std::thread::sleep(Duration::from_millis(5));
         assert!(c.flights_json(Duration::from_millis(1)).contains("unavailable"));
+    }
+
+    #[test]
+    fn adsb_fi_documents_are_renamed_to_ac() {
+        let fi = normalize(r#"{"now":1,"aircraft":[{"hex":"801768"}]}"#.into());
+        assert_eq!(fi, r#"{"now":1,"ac":[{"hex":"801768"}]}"#);
+        assert!(looks_like_adsb_json(&fi));
+        let lol = r#"{"ac":[{"hex":"a","aircraft":1}]}"#.to_string();
+        assert_eq!(normalize(lol.clone()), lol, "adsb.lol documents are untouched");
+    }
+
+    #[test]
+    fn prefers_the_primary_feed_but_sticks_with_what_works() {
+        assert_eq!(first_choice(0, 7, 60), 0);
+        assert_eq!(first_choice(1, 7, 60), 1);
+        assert_eq!(first_choice(1, 120, 60), 0);
     }
 
     #[test]

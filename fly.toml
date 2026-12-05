@@ -1,0 +1,30 @@
+# Fly.io config for the tinyBLR server (Rust, std-only) + front end.
+# Deployed by .github/workflows/fly.yml on every push to main.
+app = "tinyblr"
+primary_region = "bom" # Mumbai, closest to Bengaluru
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  TINYBLR_PORT = "8080"
+  TINYBLR_POLL_SECS = "5"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Sleep when nobody is watching; wake on the first request (a second or two).
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/api/health"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

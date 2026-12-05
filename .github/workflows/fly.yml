@@ -1,0 +1,48 @@
+# Deploys the tinyBLR server to Fly.io on every push to main.
+# One-time setup: add a Fly.io token as the repository secret FLY_API_TOKEN
+# (Settings -> Secrets and variables -> Actions). See README "Deploy to Fly.io".
+name: fly
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: fly
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip when no token is configured
+        id: guard
+        run: |
+          if [ -z "$FLY_API_TOKEN" ]; then
+            echo "FLY_API_TOKEN is not set; skipping deploy." >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+        if: steps.guard.outputs.skip != '1'
+      - name: Create the app on first deploy
+        if: steps.guard.outputs.skip != '1'
+        run: |
+          app=$(sed -n 's/^app = "\(.*\)"/\1/p' fly.toml)
+          flyctl status --app "$app" >/dev/null 2>&1 || flyctl apps create "$app" --org personal
+      - name: Deploy
+        if: steps.guard.outputs.skip != '1'
+        run: flyctl deploy --remote-only --ha=false
+      - name: Check it serves live data
+        if: steps.guard.outputs.skip != '1'
+        run: |
+          app=$(sed -n 's/^app = "\(.*\)"/\1/p' fly.toml)
+          for i in $(seq 1 12); do
+            body=$(curl -fsS "https://$app.fly.dev/api/health" || true)
+            echo "$body"
+            echo "$body" | grep -q '"has_data":true' && exit 0
+            sleep 5
+          done
+          echo "::warning::server is up but has no live data yet"
