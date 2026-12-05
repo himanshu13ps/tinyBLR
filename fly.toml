@@ -1,7 +1,7 @@
 # Fly.io config for the tinyBLR server (Rust, std-only) + front end.
 # Deployed by .github/workflows/fly.yml on every push to main.
 app = "tinyblr"
-primary_region = "bom" # Mumbai, closest to Bengaluru
+primary_region = "sin" # Singapore: Fly no longer provisions in Mumbai (bom)
 
 [build]
   dockerfile = "Dockerfile"
