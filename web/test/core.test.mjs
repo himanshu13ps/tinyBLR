@@ -3,10 +3,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-import { toWorld, toLatLon, makeCamera, project, unproject, istParts, snapToRunway, RUNWAYS, KIA } from "../js/geo.js";
+import { toWorld, toLatLon, makeCamera, project, unproject, istParts, snapToRunway, runwayY, RUNWAYS, KIA } from "../js/geo.js";
 import { normalize, Tracker, airlineFor, sizeClass, lerpAngle, phaseOf } from "../js/flights.js";
 import { simulateAircraft, along } from "../js/sim.js";
-import { departures, trainsAt } from "../js/metro.js";
+import { setLayout, taxiRoute, pointInRing, signedArea } from "../js/layout.js";
+import { Traffic } from "../js/traffic.js";
+
+const KIA_JSON = JSON.parse(readFileSync(new URL("../data/kia.json", import.meta.url)));
 
 test("lat/lon <-> world round trip, KIA is the origin", () => {
   assert.deepEqual(toWorld(KIA.lat, KIA.lon), { x: 0, y: -0 });
@@ -69,11 +72,60 @@ test("airlines, size classes and angle lerp", () => {
 
 test("ground aircraft rolling near a runway snap to its centreline", () => {
   const r = RUNWAYS[0];
-  assert.equal(snapToRunway(0, r.y + 120).y, r.y);
+  assert.equal(snapToRunway(0, runwayY(r, 0) + 120).y, runwayY(r, 0));
   assert.equal(snapToRunway(0, 0), null);
 });
 
+test("runways match the OpenStreetMap layout", () => {
+  for (const r of RUNWAYS) {
+    assert.ok(Math.abs(r.length - 4000) < 20, `${r.id} is ${r.length} m`);
+    const osm = KIA_JSON.runways.find((o) => o.ref === r.id);
+    assert.ok(osm, r.id);
+    for (const [x, y] of osm.pts) assert.ok(Math.abs(runwayY(r, x) - y) < 25, `${r.id} off at x=${x}`);
+  }
+});
+
+test("layout: gates at the jet bridges, inside the airport, off the terminals", () => {
+  const L = setLayout(KIA_JSON);
+  assert.ok(L.gates.length >= 15, `${L.gates.length} gates`);
+  for (const g of L.gates) {
+    assert.ok(pointInRing(g.x, g.y, L.boundary), `gate ${g.id} inside the aerodrome`);
+    for (const t of L.terminals) assert.ok(!pointInRing(g.x, g.y, t.ring), `gate ${g.id} not inside ${t.name}`);
+  }
+  assert.ok(L.terminals.some((t) => t.ref === "T1"));
+  assert.ok(L.tower && L.tower.h > 30);
+});
+
+test("polygon helpers", () => {
+  const sq = [[0, 0], [10, 0], [10, 10], [0, 10]];
+  assert.equal(signedArea(sq), 100);
+  assert.ok(pointInRing(5, 5, sq));
+  assert.ok(!pointInRing(15, 5, sq));
+});
+
+test("taxi routes follow the taxiway graph from runway to gate", () => {
+  const L = setLayout(KIA_JSON);
+  let found = 0;
+  for (const g of L.gates) {
+    for (const ri of [0, 1]) {
+      for (const dir of [1, -1]) {
+        const arr = taxiRoute(L, ri, dir, g, "arr");
+        const dep = taxiRoute(L, ri, dir, g, "dep");
+        if (!arr || !dep) continue;
+        found++;
+        const r = RUNWAYS[ri];
+        assert.ok(Math.abs(arr.exit.y - runwayY(r, arr.exit.x)) < 40, "exit is on the runway");
+        assert.ok(Math.abs(dep.entry.y - runwayY(r, dep.entry.x)) < 40, "entry is on the runway");
+        // Consecutive route nodes are graph neighbours.
+        for (let i = 0; i < arr.nodes.length - 1; i++) assert.ok(arr.nodes[i].adj.some((e) => e.v === arr.nodes[i + 1].i));
+      }
+    }
+  }
+  assert.ok(found >= L.gates.length, `only ${found} routable gate/runway pairs`);
+});
+
 test("simulation emits valid adsb.lol-style records with arrivals and departures", () => {
+  setLayout(KIA_JSON);
   const ms = Date.UTC(2026, 11, 4, 6, 0, 0);
   const ac = simulateAircraft(ms);
   assert.ok(ac.length >= 8, `got ${ac.length}`);
@@ -87,6 +139,23 @@ test("simulation emits valid adsb.lol-style records with arrivals and departures
   }
   // Deterministic: same clock, same sky.
   assert.deepEqual(simulateAircraft(ms), ac);
+  // Over half an hour, someone parks at a gate and someone taxis.
+  const seen = new Set();
+  for (let k = 0; k < 1800; k += 30) {
+    const t2 = new Tracker();
+    t2.update(simulateAircraft(ms + k * 1000), ms + k * 1000);
+    for (const p of t2.list()) seen.add(phaseOf(p));
+  }
+  assert.ok(seen.has("Parked") && seen.has("Taxiing") && seen.has("Departing"), [...seen].join(","));
+});
+
+test("traffic drives one way along the roads it is given", () => {
+  const t = new Traffic(KIA_JSON.traffic.map((x) => x.pts));
+  assert.ok(t.lanes.length >= 2);
+  const before = t.lanes[0].cars.map((c) => c.s);
+  for (let i = 0; i < 50; i++) t.step(0.1, Date.UTC(2026, 11, 4, 6, 0, 0));
+  assert.ok(t.lanes[0].cars.some((c, i) => c.s !== before[i]));
+  assert.equal(new Traffic([]).lanes.length, 0);
 });
 
 test("path interpolation", () => {
@@ -96,20 +165,4 @@ test("path interpolation", () => {
   assert.equal(Math.round(s.track), 90);
   assert.equal(along(path, 12).done, false);
   assert.equal(along(path, 16).done, true);
-});
-
-test("metro schedule: trains run in service hours only", () => {
-  const cfg = JSON.parse(readFileSync(new URL("../data/metro.json", import.meta.url)));
-  const purple = cfg.lines.find((l) => l.id === "purple");
-  const deps = departures(purple, cfg);
-  assert.equal(deps[0], 5 * 3600);
-  assert.ok(deps.at(-1) <= 23 * 3600);
-  const rush = trainsAt(purple, cfg, 9 * 3600);
-  const late = trainsAt(purple, cfg, 1 * 3600);
-  assert.ok(rush.length > 20, `rush ${rush.length}`);
-  assert.equal(late.length, 0);
-  for (const t of rush) assert.ok(t.pos >= 0 && t.pos <= purple.stations.length - 1);
-  // Interchanges exist between lines.
-  const green = cfg.lines.find((l) => l.id === "green");
-  assert.ok(purple.stations.includes("Majestic") && green.stations.includes("Majestic"));
 });

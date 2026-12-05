@@ -1,9 +1,8 @@
 # tinyBLR
 
-A tiny live replica of Bengaluru: real planes landing and taking off at
-Kempegowda International Airport, Namma Metro trains running across the city,
-autos, Vayu Vajra buses, a cow that stops traffic, and a Silk Board junction
-that never moves.
+A tiny live replica of Bengaluru's Kempegowda International Airport (BLR):
+real planes landing, taking off and taxiing, on a pixel-art model of the
+airport drawn from OpenStreetMap.
 
 ![tinyBLR](docs/screenshot.png)
 
@@ -14,9 +13,8 @@ Inspired by [Tiny SFO](https://tinysfo.com/).
 | Layer | Source | Live? |
 |---|---|---|
 | ✈️ Aircraft at and around BLR | [adsb.lol](https://adsb.lol) community ADS-B feed (ODbL), 40 nm around VOBL | **Live**, polled every 5 s |
-| 🚇 Namma Metro (Purple, Green, Yellow) | BMRCL station order and typical headways | Simulated from the timetable (BMRCL publishes no live train positions) |
-| 🚌🛺 Road traffic | A small car-following model | Simulated (no open live traffic data exists) |
-| 🛬 Airport layout | Hand-drawn, roughly to scale | Static |
+| 🛬 Airport layout | [OpenStreetMap](https://www.openstreetmap.org/) (ODbL): runways, taxiways, aprons, T1, T2, jet bridges, cargo area, tower, roads, lakes | Static, regenerated with a script |
+| 🚕 Road traffic | A small car-following model on the real terminal approach roads | Simulated (no open live traffic data exists) |
 
 If the live feed is down or unreachable, the page says **SIMULATED** and shows
 a believable schedule of arrivals and departures instead. Every viewer sees the
@@ -61,30 +59,37 @@ request for everyone.
 
 ### URL parameters and keys
 
-- `?at=09:15` shows the scene at that IST time (simulated): rush hour, metro
-  peaks, night.
+- `?at=09:15` shows the scene at that IST time (simulated): morning rush,
+  night.
 - `?sim=1` forces the simulation, `?night=1` / `?night=0`, `?rain=1`, `?pixel=0`
   turns off the chunky pixel rendering.
 - Keys: <kbd>P</kbd> pixels, <kbd>R</kbd> rain, <kbd>N</kbd> night,
   <kbd>S</kbd> live/sim, <kbd>+</kbd>/<kbd>-</kbd> zoom, <kbd>Esc</kbd> stop following.
 - Click a plane (or a row in the list) to follow it.
 
-## Real metro timetables
+## The airport map
 
-`web/data/metro.json` is a hand-written approximation. To use real timetables,
-download BMRCL's GTFS (DULT's Transport Data Hub, or the community feed at
-[Vonter/bmrcl-gtfs](https://github.com/Vonter/bmrcl-gtfs)) and run:
+`web/data/kia.json` is generated from OpenStreetMap. To refresh it (for
+example after someone improves the map of KIA):
 
 ```sh
-python3 scripts/gtfs_to_metro.py bmrcl.zip > web/data/metro.json
+python3 scripts/fetch_osm.py /tmp/kia-osm          # Overpass API, retries across mirrors
+python3 scripts/osm_to_kia.py /tmp/kia-osm > web/data/kia.json
 ```
+
+The converter projects everything onto the same metre grid as
+`web/js/geo.js`, simplifies lines, and exports the taxiway network as a
+graph. The simulation uses that graph to taxi aircraft along the real
+taxiways between the runways and gates, and puts the gates at the real jet
+bridges. If the runways ever change, update `RUNWAYS` in `web/js/geo.js`
+(a test checks it against `kia.json`).
 
 ## Tests
 
 ```sh
 cargo test                                         # server
 npm test                                           # front end (node:test, no deps)
-python3 -m unittest discover -s scripts -p "test_*.py"   # GTFS converter
+python3 -m unittest discover -s scripts -p "test_*.py"   # OSM converter
 ```
 
 To try the live path without network access:
@@ -99,29 +104,30 @@ TINYBLR_SOURCE_URL="file://$PWD/tests/fixtures/adsb-sample.json" cargo run
 src/main.rs        server: static files + /api/flights + /api/health
 src/upstream.rs    shared poller, cache, JSON sanity check
 src/http.rs        a very small HTTP/1.1 server (GET/HEAD, path-traversal safe)
-web/js/geo.js      coordinates, iso projection, airport layout
+web/js/geo.js      coordinates, iso projection, runways
+web/js/layout.js   loads kia.json; gates and taxi routing on the OSM taxiway graph
 web/js/flights.js  ADS-B normalising, airline liveries, smoothing/dead-reckoning
 web/js/sim.js      deterministic simulated arrivals/departures/overflights
-web/js/scene.js    the airfield, roads, trees, houses, labels
-web/js/traffic.js  autos, cabs, buses, the cow, Silk Board
+web/js/scene.js    draws the OSM airport: runways, taxiways, buildings, roads, labels
+web/js/traffic.js  cabs, cars, autos and the occasional cow on the approach roads
 web/js/planes.js   aircraft rendering
-web/js/metro.js    Namma Metro schedule simulation and panel
 web/js/main.js     camera, input, render loop, UI
+web/data/kia.json  the airport, generated from OpenStreetMap
+scripts/           fetch_osm.py + osm_to_kia.py (map), screenshot.py
 ```
 
 ## Known gaps / ideas
 
-- The airport layout is an artist's impression. Calibrate `RUNWAYS` in
-  `web/js/geo.js` against OpenStreetMap so live planes land exactly on the
-  painted runways. (Ground rolls are already snapped to the centreline.)
-- Live BMTC bus positions if/when BMTC publishes GTFS-Realtime openly.
-- Real road geometry from OpenStreetMap; more of the city (MG Road, Cubbon
-  Park, Majestic).
+- Building heights: OSM has few `height` tags here, so most buildings get a
+  default (and everything is drawn 1.6x taller so it reads at this scale).
+- Live aircraft on the ground are drawn where ADS-B says they are; they don't
+  follow taxiway centrelines exactly (only runway rolls are snapped).
+- The surrounding farmland and trees are decorative, not mapped.
 - Feeding adsb.lol from a receiver near the airport improves low-altitude
   coverage (and gets you an API key if they start requiring one).
 
 ## Credits and licences
 
-Code: MIT. Flight data © adsb.lol contributors, ODbL, when live. Metro station
-names from BMRCL. Not affiliated with BIAL, BMRCL or BMTC. Not for navigation,
-obviously.
+Code: MIT. Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright)
+contributors, ODbL. Flight data © adsb.lol contributors, ODbL, when live. Not
+affiliated with BIAL. Not for navigation, obviously.

@@ -2,11 +2,10 @@
 // centred on KIA's aerodrome reference point: x grows east, y grows SOUTH
 // (so canvas transforms keep text unmirrored), z is height.
 //
-// The airport layout below is an artist's impression at roughly the right
-// scale. Live aircraft are drawn at their true positions, and aircraft rolling
-// on a runway are snapped to its centreline (as Tiny SFO does with taxi lines),
-// which hides small layout errors. To calibrate against OpenStreetMap, adjust
-// RUNWAYS and AIRPORT only.
+// The airport itself (terminals, taxiways, aprons, buildings, roads) comes
+// from OpenStreetMap via scripts/osm_to_kia.py -> web/data/kia.json and is
+// loaded by layout.js. The runways are also here so the flight code works
+// without that file; they are the OSM centrelines, end to end.
 
 export const KIA = { lat: 13.1979, lon: 77.7063, elevationFt: 3000 };
 
@@ -24,32 +23,21 @@ export function toLatLon(x, y) {
 export const FT = 0.3048;
 export const KT = 0.514444; // m/s per knot
 
-// Two parallel east–west runways, ~4 km long, 60 m wide.
-// The terminal area sits between them and the access road comes in from the west.
+// The two parallel runways, from OpenStreetMap (ways 33494874 and 758478003).
+// Ends are the runway thresholds (without stopways); both are 4 km long and
+// tilt very slightly (true heading ~089.5°/269.5°).
 export const RUNWAYS = [
-  { id: "09L/27R", name: "North runway", y: -1050, x0: -1600, x1: 2400, width: 60 },
-  { id: "09R/27L", name: "South runway", y: 1050, x0: -1600, x1: 2400, width: 60 },
-];
+  { id: "09L/27R", name: "North runway", x0: -2186, y0: -1024, x1: 1805, y1: -990, width: 45 },
+  { id: "09R/27L", name: "South runway", x0: -1768, y0: 908, x1: 2237, y1: 942, width: 60 },
+].map((r) => ({ ...r, y: (r.y0 + r.y1) / 2, length: Math.hypot(r.x1 - r.x0, r.y1 - r.y0), angle: Math.atan2(r.y1 - r.y0, r.x1 - r.x0) }));
 
-export const AIRFIELD = { x0: -2200, x1: 3000, y0: -1450, y1: 1450 };
-
-export const AIRPORT = {
-  apron: { x: -1100, y: -620, w: 2200, h: 620 },
-  // Cross taxiways linking both parallel taxiways around the terminal area.
-  crossTaxiways: [-1350, 1350],
-  apronLane: -420,
-  terminals: [
-    { id: "T1", x: -850, y: 10, w: 520, d: 180, h: 26, roof: "#d9d4c7", wall: "#b9b2a1" },
-    { id: "T2", x: -200, y: 10, w: 1000, d: 220, h: 34, roof: "#6fa25a", wall: "#a7896a", garden: true },
-  ],
-  tower: { x: 1000, y: 60, h: 80 },
-  // Gates: where taxiing aircraft park (sim) and where you see parked planes.
-  gates: [-960, -800, -640, -480, -320, -160, 0, 160, 320, 480, 640, 800, 960].map((x) => ({ x, y: -90 })),
-};
-
-export function taxiwayY(r) {
-  return r.y + (r.y < 0 ? 220 : -220);
+/** Centreline y of runway r at x. */
+export function runwayY(r, x) {
+  return r.y0 + ((x - r.x0) * (r.y1 - r.y0)) / (r.x1 - r.x0);
 }
+
+// Rough airside extent (the OSM aerodrome boundary is in kia.json).
+export const AIRFIELD = { x0: -3300, x1: 3300, y0: -1500, y1: 1560 };
 
 // Iso projection with a 2:1 diamond. k = pixels per metre at zoom 1.
 export function makeCamera(width, height) {
@@ -104,8 +92,9 @@ export function trackToWorldAngle(trackDeg) {
  *  the snapped y (and runway); otherwise null. */
 export function snapToRunway(x, y, maxOffset = 400) {
   for (const r of RUNWAYS) {
-    if (x >= r.x0 - 300 && x <= r.x1 + 300 && Math.abs(y - r.y) <= maxOffset) {
-      return { y: r.y, runway: r };
+    const ry = runwayY(r, x);
+    if (x >= r.x0 - 300 && x <= r.x1 + 300 && Math.abs(y - ry) <= maxOffset) {
+      return { y: ry, runway: r };
     }
   }
   return null;

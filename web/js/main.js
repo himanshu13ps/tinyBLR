@@ -1,10 +1,10 @@
-import { makeCamera, project, unproject, scale, istParts, RUNWAYS } from "./geo.js";
+import { makeCamera, project, unproject, scale, istParts, RUNWAYS, runwayY } from "./geo.js";
 import { Tracker, airlineFor, phaseOf } from "./flights.js";
 import { simulateAircraft } from "./sim.js";
-import { drawGround, sceneSprites, LABELS } from "./scene.js";
+import { buildScene, drawGround, sceneSprites, sceneLabels, groundDepth } from "./scene.js";
+import { loadLayout } from "./layout.js";
 import { Traffic } from "./traffic.js";
 import { drawPlane, edgeMarker } from "./planes.js";
-import { Metro } from "./metro.js";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -40,11 +40,11 @@ const state = {
 };
 
 const cam = makeCamera(innerWidth, innerHeight);
-const HOME = { cx: 400, cy: 0, zoom: 1.3 };
+const HOME = { cx: 500, cy: -250, zoom: 1.5 };
 Object.assign(cam, HOME);
 const tracker = new Tracker();
-const traffic = new Traffic();
-let metro = null;
+let traffic = new Traffic();
+let LABELS = [];
 let raindrops = [];
 
 // ---------------------------------------------------------------- data feed
@@ -102,15 +102,12 @@ function useSim() {
   tracker.update(simulateAircraft(clock()), clock());
 }
 
-poll();
-setInterval(poll, 5000);
 // The simulation is cheap; refresh it more often than the network poll.
-setInterval(() => state.mode === "sim" && tracker.update(simulateAircraft(clock()), clock()), 1000);
-
-fetch("data/metro.json")
-  .then((r) => r.json())
-  .then((cfg) => (metro = new Metro(cfg)))
-  .catch(() => ($("metro-count").textContent = "metro data unavailable"));
+function startFeed() {
+  poll();
+  setInterval(poll, 5000);
+  setInterval(() => state.mode === "sim" && tracker.update(simulateAircraft(clock()), clock()), 1000);
+}
 
 // ---------------------------------------------------------------- layout
 function resize() {
@@ -326,7 +323,7 @@ function frame(t) {
   screenPlanes = [];
   for (const p of ground) {
     sprites.push({
-      depth: p.x + p.y + 20,
+      depth: groundDepth(p.x, p.y, p.x + p.y + 20),
       draw: (ctx) => screenPlanes.push({ p, ...drawPlane(ctx, cam, p, { time: t, night: env.night, selected: p.hex === state.selected }) }),
     });
   }
@@ -348,26 +345,16 @@ function frame(t) {
 
   drawOverlay(planes, sprites, env, now);
 
-  if (metro && (uiTick % 3 === 0 || state.mouse)) {
-    const mc = $("metro");
-    const r = mc.getBoundingClientRect();
-    const mouse = lastMetroMouse && lastMetroMouse.t > now - 5000 ? { x: lastMetroMouse.x - r.left, y: lastMetroMouse.y - r.top } : null;
-    const n = metro.draw(mc, now, mouse);
-    $("metro-count").textContent = n ? `${n} trains running` : "no trains running (service 05:00–23:00)";
-  }
   if (uiTick++ % 30 === 0) updateUI(planes, now);
   requestAnimationFrame(frame);
 }
-
-let lastMetroMouse = null;
-$("metro").addEventListener("pointermove", (e) => (lastMetroMouse = { x: e.clientX, y: e.clientY, t: clock() }));
-$("metro").addEventListener("pointerleave", () => (lastMetroMouse = null));
 
 function drawNightGlow(ctx, view) {
   ctx.globalCompositeOperation = "lighter";
   for (const r of RUNWAYS) {
     for (let x = r.x0; x <= r.x1; x += 120) {
-      for (const y of [r.y - r.width / 2 - 4, r.y + r.width / 2 + 4]) {
+      const ry = runwayY(r, x);
+      for (const y of [ry - r.width / 2 - 4, ry + r.width / 2 + 4]) {
         if (!view.contains(x, y)) continue;
         const q = project(cam, x, y, 0);
         ctx.fillStyle = "rgba(255,230,150,0.55)";
@@ -545,7 +532,7 @@ function updateUI(planes, now) {
         <span class="meta">${esc(liv.name || "—")} · ${q.onGround ? "on ground" : fmt(Math.round(q.altFt / 100) * 100) + " ft"} · ${fmt(d / 1000, 1)} km</span>
       </li>`;
     })
-    .join("") || `<li><span></span><span class="meta">No aircraft right now. Even Silk Board is quieter.</span></li>`;
+    .join("") || `<li><span></span><span class="meta">No aircraft right now. Quieter than the 4 am departures rush.</span></li>`;
 }
 
 $("flights").addEventListener("click", (e) => {
@@ -554,5 +541,17 @@ $("flights").addEventListener("click", (e) => {
 });
 
 // Expose a little for tests and the curious.
-window.tinyBLR = { cam, tracker, state, traffic };
-requestAnimationFrame(frame);
+// Load the OpenStreetMap layout first: the scene and the simulation need it.
+loadLayout()
+  .then((L) => {
+    buildScene(L);
+    LABELS = sceneLabels(L);
+    traffic = new Traffic(L.traffic.map((t) => t.pts));
+    window.tinyBLR = { cam, tracker, state, traffic, layout: L };
+    startFeed();
+    requestAnimationFrame(frame);
+  })
+  .catch((e) => {
+    document.getElementById("mode").textContent = "map failed to load";
+    console.error(e);
+  });

@@ -2,7 +2,8 @@
 // runways plus a few overflights, all derived from the clock so every viewer
 // sees the same sky. Output uses the adsb.lol v2 record format so it goes
 // through exactly the same pipeline as live data.
-import { RUNWAYS, AIRPORT, taxiwayY, toLatLon, FT, KT, rng } from "./geo.js";
+import { RUNWAYS, runwayY, toLatLon, FT, KT, rng } from "./geo.js";
+import { layout, taxiRoute } from "./layout.js";
 
 const FLEET = [
   ["IGO", ["A20N", "A21N", "A320", "AT76"], 0.42],
@@ -41,10 +42,13 @@ function pickFlight(r) {
 // Piecewise-linear path: [{x, y, z, v (m/s)}]; returns state at time t (s).
 export function along(path, t) {
   let elapsed = 0;
+  let lastTrack = path[0].track ?? 90; // heading kept while stationary
   for (let i = 0; i < path.length - 1; i++) {
     const a = path[i];
     const b = path[i + 1];
     const dist = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+    // `back` marks a pushback: the aircraft moves tail first.
+    const segTrack = Math.hypot(b.x - a.x, b.y - a.y) > 0.5 ? ((Math.atan2(b.x - a.x, -(b.y - a.y)) * 180) / Math.PI + (b.back ? 540 : 360)) % 360 : lastTrack;
     const vAvg = Math.max(1, (a.v + b.v) / 2);
     const dur = b.hold ?? dist / vAvg;
     if (t <= elapsed + dur) {
@@ -57,12 +61,13 @@ export function along(path, t) {
         y: a.y + dy * f,
         z: a.z + (b.z - a.z) * f,
         v: b.hold ? 0 : a.v + (b.v - a.v) * f,
-        track: moving ? ((Math.atan2(dx, -dy) * 180) / Math.PI + 360) % 360 : a.track ?? 90,
+        track: moving ? segTrack : lastTrack,
         vz: dur > 0 ? (b.z - a.z) / dur : 0,
         done: false,
       };
     }
     elapsed += dur;
+    lastTrack = segTrack;
   }
   return { ...path[path.length - 1], done: true };
 }
@@ -79,50 +84,65 @@ export function pathDuration(path) {
 
 const GLIDE = Math.tan((3 * Math.PI) / 180);
 
-/** dir = +1 for eastbound (rwy 09), -1 for westbound (rwy 27). */
-const nearestCross = (x) => AIRPORT.crossTaxiways.reduce((a, b) => (Math.abs(b - x) < Math.abs(a - x) ? b : a));
-
-function arrivalPath(rwy, dir, gate, r) {
-  const thr = dir > 0 ? rwy.x0 + 300 : rwy.x1 - 300; // touchdown point
-  const far = 32000;
-  const turnoff = thr + dir * 2300;
-  const taxiY = taxiwayY(rwy);
-  const cross = nearestCross(turnoff);
-  const lane = AIRPORT.apronLane;
-  const jitter = (r() - 0.5) * 6000;
-  return [
-    { x: thr - dir * far, y: rwy.y + jitter, z: 2700, v: 230 * KT },
-    { x: thr - dir * 16000, y: rwy.y, z: 16000 * GLIDE, v: 170 * KT },
-    { x: thr, y: rwy.y, z: 0, v: 140 * KT },
-    { x: turnoff, y: rwy.y, z: 0, v: 18 * KT },
-    { x: turnoff + dir * 150, y: taxiY, z: 0, v: 15 * KT },
-    { x: cross, y: taxiY, z: 0, v: 15 * KT },
-    { x: cross, y: lane, z: 0, v: 12 * KT },
-    { x: gate.x, y: lane, z: 0, v: 8 * KT },
-    { x: gate.x, y: gate.y, z: 0, v: 3 * KT },
-    { x: gate.x, y: gate.y, z: 0, v: 0, hold: 90 },
-  ];
+// Points along runway r, `along` metres from its west end.
+function onRunway(r, along, z, v) {
+  const x = r.x0 + Math.cos(r.angle) * along;
+  return { x, y: runwayY(r, x), z, v };
 }
 
-function departurePath(rwy, dir, gate) {
-  const start = dir > 0 ? rwy.x0 + 60 : rwy.x1 - 60;
-  const taxiY = taxiwayY(rwy);
-  const cross = nearestCross(start);
-  const lane = AIRPORT.apronLane;
-  const rotate = start + dir * 1900;
-  return [
-    { x: gate.x, y: gate.y, z: 0, v: 0 },
-    { x: gate.x, y: gate.y, z: 0, v: 0, hold: 40 },
-    { x: gate.x, y: lane, z: 0, v: 5 * KT },
-    { x: cross, y: lane, z: 0, v: 14 * KT },
-    { x: cross, y: taxiY, z: 0, v: 16 * KT },
-    { x: start - dir * 150, y: taxiY, z: 0, v: 16 * KT },
-    { x: start, y: rwy.y, z: 0, v: 8 * KT },
-    { x: start, y: rwy.y, z: 0, v: 0, hold: 25 },
-    { x: rotate, y: rwy.y, z: 0, v: 150 * KT },
-    { x: rotate + dir * 9000, y: rwy.y + (rwy.y < 0 ? -1500 : 1500), z: 1400, v: 220 * KT },
-    { x: rotate + dir * 40000, y: rwy.y + (rwy.y < 0 ? -12000 : 12000), z: 6000, v: 290 * KT },
+const taxiPts = (nodes, v) => nodes.map((n) => ({ x: n.x, y: n.y, z: 0, v }));
+
+/** dir = +1 for eastbound (rwy 09), -1 for westbound (rwy 27). */
+function arrivalPath(ri, dir, gate, r) {
+  const rwy = RUNWAYS[ri];
+  const thrAlong = dir > 0 ? 300 : rwy.length - 300; // touchdown point
+  const thr = onRunway(rwy, thrAlong, 0, 140 * KT);
+  const far = 32000;
+  const jitter = (r() - 0.5) * 6000;
+  const path = [
+    { x: thr.x - dir * far, y: thr.y + jitter, z: 2700, v: 230 * KT },
+    { x: thr.x - dir * 16000, y: thr.y, z: 16000 * GLIDE, v: 170 * KT },
+    thr,
   ];
+  const route = layout && gate && taxiRoute(layout, ri, dir, gate, "arr");
+  if (!route) {
+    // No airport layout: roll out and vacate at the far end.
+    path.push(onRunway(rwy, thrAlong + dir * 2400, 0, 15 * KT));
+    return path;
+  }
+  const exit = route.exit;
+  path.push({ x: exit.x - dir * 60, y: runwayY(rwy, exit.x - dir * 60), z: 0, v: 22 * KT });
+  path.push(...taxiPts(route.nodes, 16 * KT));
+  path.push({ x: gate.x, y: gate.y, z: 0, v: 3 * KT });
+  path.push({ x: gate.x, y: gate.y, z: 0, v: 0, hold: 90 });
+  return path;
+}
+
+function departurePath(ri, dir, gate) {
+  const rwy = RUNWAYS[ri];
+  const route = layout && gate && taxiRoute(layout, ri, dir, gate, "dep");
+  let startAlong = dir > 0 ? 60 : rwy.length - 60;
+  const path = [];
+  if (route) {
+    const entry = route.entry;
+    startAlong = Math.hypot(entry.x - rwy.x0, entry.y - rwy.y0);
+    const push = route.nodes[0];
+    const noseIn = ((Math.atan2(-gate.nx, gate.ny) * 180) / Math.PI + 360) % 360;
+    path.push(
+      { x: gate.x, y: gate.y, z: 0, v: 0, track: noseIn },
+      { x: gate.x, y: gate.y, z: 0, v: 0, hold: 40 },
+      { x: push.x, y: push.y, z: 0, v: 3 * KT, back: true },
+      { x: push.x, y: push.y, z: 0, v: 0, hold: 15 },
+      ...taxiPts(route.nodes.slice(1), 15 * KT),
+    );
+  }
+  const start = onRunway(rwy, startAlong, 0, 6 * KT);
+  const rotateAlong = startAlong + dir * 1900;
+  const rot = onRunway(rwy, rotateAlong, 0, 150 * KT);
+  path.push(start, { ...start, v: 0, hold: 25 }, rot);
+  path.push({ x: rot.x + dir * 9000, y: rot.y + (rwy.y < 0 ? -1500 : 1500), z: 1400, v: 220 * KT });
+  path.push({ x: rot.x + dir * 40000, y: rot.y + (rwy.y < 0 ? -12000 : 12000), z: 6000, v: 290 * KT });
+  return path;
 }
 
 function overflightPath(r) {
@@ -163,15 +183,16 @@ export function simulateAircraft(nowMs) {
       sim: true,
     });
   };
-  const gates = AIRPORT.gates;
+  const gates = layout?.gates || [];
   for (const kind of ["arr", "dep"]) {
     const base = Math.floor(t / SLOT);
     for (let k = base - 14; k <= base; k++) {
       const r = rng(k * 7919 + (kind === "arr" ? 1 : 2));
       const f = pickFlight(r);
-      const rwy = RUNWAYS[kind === "arr" ? (k % 2 === 0 ? 0 : 1) : k % 2 === 0 ? 1 : 0];
-      const gate = gates[(k * 5 + (kind === "arr" ? 0 : 6)) % gates.length];
-      const path = kind === "arr" ? arrivalPath(rwy, dir, gate, r) : departurePath(rwy, dir, gate);
+      const ri = kind === "arr" ? (k % 2 === 0 ? 0 : 1) : k % 2 === 0 ? 1 : 0;
+      const gate = gates.length ? gates[(k * 7 + (kind === "arr" ? 0 : Math.floor(gates.length / 2))) % gates.length] : null;
+      const path = kind === "arr" ? arrivalPath(ri, dir, gate, r) : departurePath(ri, dir, gate);
+      if (kind === "dep" && !gate) continue;
       const rel = t - (k * SLOT + (kind === "dep" ? SLOT / 2 : 0));
       if (rel < 0) continue;
       const s = along(path, rel);
