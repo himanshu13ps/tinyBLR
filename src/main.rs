@@ -53,7 +53,10 @@ fn main() {
         let cache = cache.clone();
         thread::spawn(move || {
             http::handle_connection(stream, |req: &Request| match req.path.as_str() {
-                "/api/flights" => Response::json(cache.flights_json(max_age)),
+                "/api/flights" => {
+                    cache.wait_for_first_poll(std::time::Duration::from_secs(7)); // page gives up at 8 s
+                    Response::json(cache.flights_json(max_age))
+                }
                 "/api/health" => Response::json(cache.health_json()),
                 p => http::serve_file(&root, p),
             })

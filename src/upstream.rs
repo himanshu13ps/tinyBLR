@@ -98,6 +98,21 @@ impl Cache {
         }
     }
 
+    /// True once the first poll has finished (with data or an error).
+    pub fn first_poll_done(&self) -> bool {
+        self.0.read().unwrap().polls > 0
+    }
+
+    /// Right after a cold start (Fly wakes the machine on the first request)
+    /// there is nothing cached yet: wait briefly for the first poll instead of
+    /// telling that visitor "unavailable" and sending them to the simulation.
+    pub fn wait_for_first_poll(&self, timeout: Duration) {
+        let start = Instant::now();
+        while !self.first_poll_done() && start.elapsed() < timeout {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     pub fn health_json(&self) -> String {
         let s = self.0.read().unwrap();
         format!(
@@ -288,6 +303,23 @@ mod tests {
         assert_eq!(first_choice(0, 7, 60), 0);
         assert_eq!(first_choice(1, 7, 60), 1);
         assert_eq!(first_choice(1, 120, 60), 0);
+    }
+
+    #[test]
+    fn waits_for_the_first_poll_only_until_it_lands() {
+        let c = Cache::default();
+        let t = Instant::now();
+        c.wait_for_first_poll(Duration::from_millis(150));
+        assert!(t.elapsed() >= Duration::from_millis(150), "nothing cached: waits out the timeout");
+        let c2 = c.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            c2.store_ok(r#"{"ac":[]}"#.into(), "adsb.lol (ODbL)");
+        });
+        let t = Instant::now();
+        c.wait_for_first_poll(Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(2), "returns as soon as data arrives");
+        assert!(c.flights_json(Duration::from_secs(60)).starts_with("{\"mode\":\"live\""));
     }
 
     #[test]
