@@ -97,6 +97,25 @@ taxiways between the runways and gates, and puts the gates at the real jet
 bridges. If the runways ever change, update `RUNWAYS` in `web/js/geo.js`
 (a test checks it against `kia.json`).
 
+## Flight numbers and routes
+
+Aircraft broadcast a radio callsign, not the flight number on your ticket.
+For all-digit callsigns the two match once the airline's ICAO code is swapped
+for its IATA code (`IGO6526` is **6E 6526**). Some flights use lettered
+callsigns (`IGO87MR`) to avoid confusable numbers; those can't be mapped to a
+flight number from free data, so the page shows the callsign. Routes (shown
+as "≈ BLR → AMD") are crowd-sourced and occasionally out of date.
+
+The data comes from the [Virtual Radar Server standing data](https://github.com/vradarserver/standing-data)
+(CC0). Refresh it with:
+
+```sh
+python3 scripts/build_flight_data.py > web/data/flights.json
+```
+
+The search box in the flight list matches flight numbers (`6E6545`),
+callsigns, registrations (`VT-ILW`), airlines and route airports (`AMD`).
+
 ## Tests
 
 ```sh
@@ -120,13 +139,15 @@ src/http.rs        a very small HTTP/1.1 server (GET/HEAD, path-traversal safe)
 web/js/geo.js      coordinates, iso projection, runways
 web/js/layout.js   loads kia.json; gates and taxi routing on the OSM taxiway graph
 web/js/flights.js  ADS-B normalising, airline liveries, smoothing/dead-reckoning
+web/js/flightinfo.js  callsign -> flight number ("IGO6526" -> "6E 6526"), routes, search
 web/js/sim.js      deterministic simulated arrivals/departures/overflights
 web/js/scene.js    draws the OSM airport: runways, taxiways, buildings, roads, labels
 web/js/traffic.js  cabs, cars, autos and the occasional cow on the approach roads
 web/js/planes.js   aircraft rendering
 web/js/main.js     camera, input, render loop, UI
 web/data/kia.json  the airport, generated from OpenStreetMap
-scripts/           fetch_osm.py + osm_to_kia.py (map), screenshot.py
+web/data/flights.json  airline codes, routes via BLR, airports (VRS standing data)
+scripts/           fetch_osm.py + osm_to_kia.py (map), build_flight_data.py, screenshot.py
 ```
 
 ## Known gaps / ideas
@@ -142,5 +163,6 @@ scripts/           fetch_osm.py + osm_to_kia.py (map), screenshot.py
 ## Credits and licences
 
 Code: MIT. Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright)
-contributors, ODbL. Flight data © adsb.lol contributors, ODbL, when live. Not
+contributors, ODbL. Airline, airport and route data: Virtual Radar Server
+standing data, CC0. Flight data © adsb.lol contributors, ODbL, when live. Not
 affiliated with BIAL. Not for navigation, obviously.

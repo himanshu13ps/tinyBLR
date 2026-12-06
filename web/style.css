@@ -75,7 +75,15 @@ h1 b { color: var(--accent); }
   border-radius: 10px;
   padding: 10px 12px;
 }
-#panel.collapsed #flights, #panel.collapsed .hint { display: none; }
+#panel.collapsed #flights, #panel.collapsed .hint, #panel.collapsed #search { display: none; }
+#search {
+  margin-top: 8px; width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px;
+  border: 1px solid #333b47; background: #0f1319; color: var(--ink); font: 12px var(--mono);
+}
+#search:focus { outline: none; border-color: #5f7f99; }
+#flights .cs small { color: var(--muted); font-size: 10px; }
+#flights li.note { display: block; cursor: default; color: var(--muted); font-size: 11px; line-height: 1.45; }
+#tooltip .t-cs small { color: var(--muted); font-size: 11px; font-weight: 400; }
 .panel-head { display: flex; justify-content: space-between; align-items: center; }
 h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink); }
 #collapse { background: none; border: 0; color: var(--muted); font: inherit; font-size: 18px; cursor: pointer; }

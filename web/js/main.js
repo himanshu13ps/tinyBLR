@@ -3,6 +3,7 @@ import { Tracker, airlineFor, phaseOf } from "./flights.js";
 import { simulateAircraft } from "./sim.js";
 import { buildScene, drawGround, sceneSprites, sceneLabels, groundDepth } from "./scene.js";
 import { loadLayout } from "./layout.js";
+import { loadFlightInfo, flightLabel, matchesQuery, looksLikeFlightNumber } from "./flightinfo.js";
 import { Traffic } from "./traffic.js";
 import { drawPlane, edgeMarker } from "./planes.js";
 
@@ -32,6 +33,7 @@ const state = {
   rain: params.get("rain") === "1" ? true : null, // null = automatic
   nightOverride: params.has("night") ? params.get("night") === "1" : null,
   selected: null,
+  query: "",
   follow: false,
   hoverHex: null,
   mouse: null,
@@ -426,14 +428,15 @@ function drawOverlay(planes, sprites, env, now) {
     const show = p.hex === state.selected || p.hex === state.hoverHex || cam.zoom > 2.2 || (!p.onGround && p.z < 1500 && cam.zoom > 1.1);
     if (!show || !p.callsign) continue;
     const liv = airlineFor(p.callsign);
+    const tag = flightLabel(p.callsign).primary;
     octx.font = "600 11px ui-monospace, Menlo, monospace";
-    const w = octx.measureText(p.callsign).width + 10;
+    const w = octx.measureText(tag).width + 10;
     octx.fillStyle = liv.tail;
     octx.fillRect(sp.sx + 10, sp.sy - 22, w, 15);
     octx.fillStyle = "#fff";
     octx.textAlign = "left";
     octx.textBaseline = "middle";
-    octx.fillText(p.callsign, sp.sx + 15, sp.sy - 14.5);
+    octx.fillText(tag, sp.sx + 15, sp.sy - 14.5);
     octx.strokeStyle = "rgba(255,255,255,0.5)";
     octx.beginPath();
     octx.moveTo(sp.sx + 3, sp.sy - 3);
@@ -474,11 +477,14 @@ function fmt(n, d = 0) {
 
 function showTooltip(p, sp) {
   const liv = airlineFor(p.callsign);
+  const fl = flightLabel(p.callsign);
   const alt = p.onGround ? "on the ground" : `${fmt(Math.round(p.altFt / 100) * 100)} ft`;
   const vs = p.vrate ? ` ${p.vrate > 0 ? "↑" : "↓"}${fmt(Math.abs(p.vrate))} fpm` : "";
+  const title = p.callsign ? (fl.flight ? `${esc(fl.flight)} <small>${esc(fl.callsign)}</small>` : `${esc(fl.callsign)}${fl.iata ? ` <small>${esc(fl.iata)} · callsign</small>` : ""}`) : esc(p.hex.toUpperCase());
+  const route = fl.route ? `<div class="t-row" title="Crowd-sourced route for this callsign; may be out of date">≈ <b>${esc(fl.route.text)}</b> · ${esc(fl.route.cities.filter(Boolean).join(" → "))}</div>` : "";
   tooltip.innerHTML = `
-    <div class="t-cs" style="color:${liv.tail === "#ffffff" ? "#fff" : "inherit"}">${esc(p.callsign || p.hex.toUpperCase())}</div>
-    <div class="t-row">${esc(liv.name || "Unknown operator")}${p.type ? " · <b>" + esc(p.type) + "</b>" : ""}${p.reg ? " · " + esc(p.reg) : ""}</div>
+    <div class="t-cs" style="color:${liv.tail === "#ffffff" ? "#fff" : "inherit"}">${title}</div>
+    <div class="t-row">${esc(liv.name || fl.airline || "Unknown operator")}${p.type ? " · <b>" + esc(p.type) + "</b>" : ""}${p.reg ? " · " + esc(p.reg) : ""}</div>${route}
     <div class="t-row">${esc(phaseOf(p))} · <b>${alt}</b>${vs}</div>
     <div class="t-row"><b>${fmt(p.gs)} kt</b> · track ${fmt(p.track)}° · ${fmt(Math.hypot(p.x, p.y) / 1000, 1)} km from BLR</div>`;
   tooltip.hidden = false;
@@ -505,22 +511,50 @@ function updateUI(planes, now) {
   $("stats").innerHTML = `<b>${planes.length}</b> aircraft · <b>${count((x) => x === "Arriving")}</b> arriving · <b>${count((x) => x === "Departing" || x === "Takeoff roll")}</b> departing · <b>${count((x) => x === "Parked" || x === "Taxiing" || x.endsWith("roll"))}</b> on the ground`;
 
   const list = planes
+    .filter((q) => matchesQuery(q, state.query))
     .map((q) => ({ q, d: Math.hypot(q.x, q.y) }))
     .sort((a, b) => a.d - b.d)
-    .slice(0, 25);
+    .slice(0, state.query ? 100 : 25);
+  lastMatches = list.map(({ q }) => q.hex);
   const ol = $("flights");
   ol.innerHTML = list
     .map(({ q, d }) => {
       const liv = airlineFor(q.callsign);
+      const fl = flightLabel(q.callsign);
+      const name = q.callsign ? (fl.flight ? `${esc(fl.flight)} <small>${esc(fl.callsign)}</small>` : esc(fl.callsign)) : esc(q.hex.toUpperCase());
+      const route = fl.route ? `≈ ${esc(fl.route.text)} · ` : "";
       return `<li data-hex="${esc(q.hex)}" class="${q.hex === state.selected ? "sel" : ""}">
         <span class="dot" style="background:${liv.tail}"></span>
-        <span class="cs">${esc(q.callsign || q.hex.toUpperCase())} <span class="ph">${esc(q.type)}</span></span>
+        <span class="cs">${name} <span class="ph">${esc(q.type)}</span></span>
         <span class="ph">${esc(phaseOf(q))}</span>
-        <span class="meta">${esc(liv.name || "—")} · ${q.onGround ? "on ground" : fmt(Math.round(q.altFt / 100) * 100) + " ft"} · ${fmt(d / 1000, 1)} km</span>
+        <span class="meta">${route}${esc(liv.name || fl.airline || "—")} · ${q.onGround ? "on ground" : fmt(Math.round(q.altFt / 100) * 100) + " ft"} · ${fmt(d / 1000, 1)} km</span>
       </li>`;
     })
-    .join("") || `<li><span></span><span class="meta">No aircraft right now. Quieter than the 4 am departures rush.</span></li>`;
+    .join("") || emptyNote();
 }
+
+let lastMatches = [];
+
+function emptyNote() {
+  if (!state.query) return `<li class="note">No aircraft right now. Quieter than the 4 am departures rush.</li>`;
+  const q = esc(state.query.trim());
+  if (looksLikeFlightNumber(state.query)) {
+    return `<li class="note">Nothing is broadcasting as <b>${q}</b> right now. Planes show up when their transponder switches on, usually around pushback. Some flights also fly under a lettered callsign (like IGO87MR) that can't be matched to a flight number from free data.</li>`;
+  }
+  return `<li class="note">No aircraft match <b>${q}</b>.</li>`;
+}
+
+$("search").addEventListener("input", (e) => {
+  state.query = e.target.value;
+  uiTick = 0; // refresh the list on the next frame
+});
+$("search").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && lastMatches.length) select(lastMatches[0]);
+  if (e.key === "Escape") {
+    e.target.value = state.query = "";
+    uiTick = 0;
+  }
+});
 
 $("flights").addEventListener("click", (e) => {
   const li = e.target.closest("li[data-hex]");
@@ -529,6 +563,7 @@ $("flights").addEventListener("click", (e) => {
 
 // Expose a little for tests and the curious.
 // Load the OpenStreetMap layout first: the scene and the simulation need it.
+loadFlightInfo().catch((e) => console.warn("flight info unavailable:", e.message)); // labels fall back to callsigns
 loadLayout()
   .then((L) => {
     buildScene(L);

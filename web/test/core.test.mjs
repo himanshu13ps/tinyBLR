@@ -8,6 +8,7 @@ import { normalize, Tracker, airlineFor, sizeClass, lerpAngle, phaseOf } from ".
 import { simulateAircraft, along } from "../js/sim.js";
 import { setLayout, taxiRoute, pointInRing, signedArea } from "../js/layout.js";
 import { Traffic } from "../js/traffic.js";
+import { setFlightInfo, flightLabel, matchesQuery, looksLikeFlightNumber } from "../js/flightinfo.js";
 
 const KIA_JSON = JSON.parse(readFileSync(new URL("../data/kia.json", import.meta.url)));
 
@@ -165,4 +166,28 @@ test("path interpolation", () => {
   assert.equal(Math.round(s.track), 90);
   assert.equal(along(path, 12).done, false);
   assert.equal(along(path, 16).done, true);
+});
+
+test("flight labels: numeric callsigns become flight numbers, lettered ones don't", () => {
+  setFlightInfo(JSON.parse(readFileSync(new URL("../data/flights.json", import.meta.url))));
+  assert.equal(flightLabel("IGO6526").flight, "6E 6526");
+  assert.equal(flightLabel("IGO0612 ").flight, "6E 612", "leading zeros dropped");
+  assert.equal(flightLabel("AXB1471").primary, "IX 1471");
+  const lettered = flightLabel("IGO87MR");
+  assert.equal(lettered.flight, null);
+  assert.equal(lettered.primary, "IGO87MR");
+  assert.equal(lettered.iata, "6E");
+  assert.equal(flightLabel("VTSRK").primary, "VTSRK", "registrations as callsigns pass through");
+  assert.equal(flightLabel("").primary, "");
+  const r = flightLabel("IGO6545").route;
+  assert.ok(r && r.codes[0] === "BLR", JSON.stringify(r));
+});
+
+test("search matches flight numbers, callsigns, registrations and route airports", () => {
+  setFlightInfo(JSON.parse(readFileSync(new URL("../data/flights.json", import.meta.url))));
+  const p = { callsign: "IGO6545", reg: "VT-ILW", hex: "800abc", type: "A21N" };
+  for (const q of ["6E6545", "6e 6545", "IGO6545", "vt-ilw", "VTILW", "indigo", "BLR", ""]) assert.ok(matchesQuery(p, q), q);
+  for (const q of ["6E6546", "AI 6545", "XYZ"]) assert.ok(!matchesQuery(p, q), q);
+  assert.ok(looksLikeFlightNumber("6E 6545") && looksLikeFlightNumber("ai101"));
+  assert.ok(!looksLikeFlightNumber("IGO87MR") && !looksLikeFlightNumber("BLR"));
 });
