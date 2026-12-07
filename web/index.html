@@ -6,7 +6,7 @@
     <title>tinyBLR · a tiny live Bengaluru airport</title>
     <meta name="description" content="A tiny live replica of Kempegowda International Airport, Bengaluru: real planes landing, taking off and taxiing." />
     <meta property="og:title" content="tinyBLR · a tiny live Bengaluru airport" />
-    <meta property="og:description" content="Live planes at BLR, drawn from OpenStreetMap, in pixel art." />
+    <meta property="og:description" content="Live planes at BLR, drawn from OpenStreetMap, in pixel art or 3D." />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='%23f6d02f'/><rect x='3' y='5' width='10' height='6' fill='%232bb24c'/></svg>" />
     <link rel="stylesheet" href="style.css" />
   </head>
@@ -25,6 +25,11 @@
         <div id="stats"></div>
       </header>
 
+      <div id="viewmode" role="group" aria-label="View">
+        <button data-view="pixel" aria-pressed="true" title="Isometric pixel art">Pixel</button>
+        <button data-view="3d" aria-pressed="false" title="3D view: pan, rotate and tilt (key 3)">3D</button>
+      </div>
+
       <aside id="panel">
         <div class="panel-head">
           <h2>Around BLR</h2>
@@ -32,7 +37,7 @@
         </div>
         <input id="search" type="search" placeholder="Find 6E 6545, IGO87MR, VT-…, AMD" autocomplete="off" spellcheck="false" aria-label="Find a flight" />
         <ol id="flights"></ol>
-        <p class="hint">Drag to pan · scroll/pinch to zoom · click a plane to follow · <kbd>P</kbd> pixels · <kbd>R</kbd> rain · <kbd>N</kbd> night</p>
+        <p class="hint" id="hint">Drag to pan · scroll/pinch to zoom · click a plane to follow · <kbd>P</kbd> pixels · <kbd>R</kbd> rain · <kbd>N</kbd> night</p>
       </aside>
 
       <nav id="zoom">

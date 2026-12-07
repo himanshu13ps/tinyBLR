@@ -30,6 +30,8 @@ const state = {
   mode: "connecting", // live | sim
   forceSim: params.get("sim") === "1" || params.has("at"),
   pixel: params.get("pixel") !== "0",
+  // "pixel" (the isometric pixel art) or "3d" (three.js, loaded on demand).
+  view: params.get("view") === "3d" || (!params.has("view") && localStorage.getItem("tinyblr.view") === "3d") ? "3d" : "pixel",
   rain: params.get("rain") === "1" ? true : null, // null = automatic
   nightOverride: params.has("night") ? params.get("night") === "1" : null,
   selected: null,
@@ -47,6 +49,9 @@ Object.assign(cam, HOME);
 const tracker = new Tracker();
 let traffic = new Traffic();
 let LABELS = [];
+let sceneData = null; // buildScene() output, shared with the 3D view
+let view3d = null; // the 3D view, once loaded
+let view3dLoading = null;
 let raindrops = [];
 
 // ---------------------------------------------------------------- data feed
@@ -112,6 +117,7 @@ function resize() {
   overlay.width = Math.round(r.width * dpr);
   overlay.height = Math.round(r.height * dpr);
   overlay.dataset.dpr = dpr;
+  if (view3d) view3d.setSize(r.width, r.height);
 }
 addEventListener("resize", resize);
 resize();
@@ -146,7 +152,13 @@ function zoomAt(factor, sx = cam.width / 2, sy = cam.height / 2) {
 let drag = null;
 const pointers = new Map();
 stage.addEventListener("pointerdown", (e) => {
-  if (e.target.closest("#panel, #zoom, #hud")) return;
+  if (e.target.closest("#panel, #zoom, #hud, #viewmode")) return;
+  if (is3d()) {
+    // The 3D view's own controls pan, rotate and zoom; only watch for clicks.
+    drag = { x: e.offsetX, y: e.offsetY, moved: 0, pinch: null, three: true };
+    pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+    return;
+  }
   stage.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
   drag = { x: e.offsetX, y: e.offsetY, moved: 0, pinch: null };
@@ -156,6 +168,11 @@ stage.addEventListener("pointermove", (e) => {
   if (!drag || !pointers.has(e.pointerId)) return;
   const prev = pointers.get(e.pointerId);
   pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+  if (drag.three) {
+    drag.moved += Math.abs(e.offsetX - prev.x) + Math.abs(e.offsetY - prev.y) + (pointers.size > 1 ? 10 : 0);
+    if (drag.moved > 4) state.follow = false;
+    return;
+  }
   if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
     const d = Math.hypot(a.x - b.x, a.y - b.y);
@@ -190,12 +207,14 @@ stage.addEventListener("pointerup", endPointer);
 stage.addEventListener("pointercancel", endPointer);
 stage.addEventListener("pointerleave", () => (state.mouse = null));
 stage.addEventListener("wheel", (e) => {
+  if (is3d()) return; // handled by the 3D controls
   e.preventDefault();
   zoomAt(Math.exp(-e.deltaY * 0.0015), e.offsetX, e.offsetY);
 }, { passive: false });
 
-document.querySelectorAll("#zoom [data-zoom]").forEach((b) => b.addEventListener("click", () => zoomAt(Number(b.dataset.zoom))));
+document.querySelectorAll("#zoom [data-zoom]").forEach((b) => b.addEventListener("click", () => (is3d() ? view3d.zoom(Number(b.dataset.zoom)) : zoomAt(Number(b.dataset.zoom)))));
 $("home").addEventListener("click", () => {
+  if (is3d()) view3d.home();
   Object.assign(cam, HOME);
   state.follow = false;
   state.selected = null;
@@ -209,13 +228,13 @@ $("collapse").addEventListener("click", () => {
 addEventListener("keydown", (e) => {
   if (e.target.closest?.("input, textarea")) return;
   const k = e.key.toLowerCase();
-  if (k === "p") {
+  if (k === "p" && !is3d()) {
     state.pixel = !state.pixel;
     resize();
-  } else if (k === "r") state.rain = !(state.rain ?? autoRain());
+  } else if (k === "3") setView(is3d() ? "pixel" : "3d"); else if (k === "r") state.rain = !(state.rain ?? autoRain());
   else if (k === "n") state.nightOverride = !(state.nightOverride ?? autoNight());
-  else if (k === "+" || k === "=") zoomAt(1.25);
-  else if (k === "-") zoomAt(0.8);
+  else if (k === "+" || k === "=") is3d() ? view3d.zoom(1.25) : zoomAt(1.25);
+  else if (k === "-") is3d() ? view3d.zoom(0.8) : zoomAt(0.8);
   else if (k === "escape") {
     state.selected = null;
     state.follow = false;
@@ -254,7 +273,47 @@ function select(hex) {
   state.selected = hex;
   state.follow = true;
   if (cam.zoom < 1.5) cam.zoom = 1.5;
+  if (is3d()) {
+    const p = tracker.list().find((q) => q.hex === hex);
+    if (p) view3d.focus(p.x, p.y, p.onGround ? 0 : p.z, p.onGround);
+  }
 }
+
+// ---------------------------------------------------------------- 3D view
+const is3d = () => state.view === "3d" && !!view3d;
+
+/** Switch between the pixel view and the 3D view (loading three.js once). */
+async function setView(v) {
+  state.view = v;
+  try {
+    localStorage.setItem("tinyblr.view", v);
+  } catch {}
+  document.querySelectorAll("#viewmode button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.view === v)));
+  if (v === "3d" && !view3d) {
+    const badge = $("mode");
+    badge.textContent = "loading 3D…";
+    try {
+      view3dLoading ||= import("./view3d.js");
+      const mod = await view3dLoading;
+      if (!view3d) {
+        view3d = mod.createView3D({ container: stage, layout: window.tinyBLR.layout, scene: sceneData });
+        resize();
+      }
+    } catch (e) {
+      console.error(e);
+      state.view = "pixel";
+      state.error = "3D view unavailable: " + (e.message || e);
+      badge.title = state.error;
+      document.querySelectorAll("#viewmode button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.view === "pixel")));
+    }
+  }
+  stage.classList.toggle("three", state.view === "3d" && !!view3d);
+  $("hint").innerHTML = is3d()
+    ? "Drag to pan · right-drag, Shift+drag or two fingers to rotate and tilt · scroll/pinch to zoom · click a plane to follow · <kbd>3</kbd> pixel view · <kbd>R</kbd> rain · <kbd>N</kbd> night"
+    : "Drag to pan · scroll/pinch to zoom · click a plane to follow · <kbd>3</kbd> 3D view · <kbd>P</kbd> pixels · <kbd>R</kbd> rain · <kbd>N</kbd> night";
+  uiTick = 0;
+}
+document.querySelectorAll("#viewmode button").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
 
 // ---------------------------------------------------------------- environment
 function autoNight(ms = clock()) {
@@ -293,10 +352,21 @@ function frame(t) {
     if (p) {
       cam.cx += (p.x - cam.cx) * Math.min(1, dt * 3);
       cam.cy += (p.y - cam.cy) * Math.min(1, dt * 3);
+      if (is3d()) view3d.follow(p.x, p.y, p.onGround ? 0 : p.z, dt);
     } else state.follow = false;
   }
 
   const tn = tint(now);
+  if (is3d()) {
+    const rain = state.rain ?? autoRain(now);
+    const override = state.nightOverride === null ? null : state.nightOverride ? "night" : "day";
+    screenPlanes = view3d.render({ planes, traffic, env: { override, rain }, selected: state.selected, hover: state.hoverHex, dt, now });
+    drawOverlay(planes, [], { time: t, night: tn.night }, now);
+    if (rain) drawRain(octx, dt);
+    if (uiTick++ % 30 === 0) updateUI(planes, now);
+    requestAnimationFrame(frame);
+    return;
+  }
   const env = { time: t, night: tn.night };
   const view = viewBounds(400);
 
@@ -398,11 +468,14 @@ function drawOverlay(planes, sprites, env, now) {
   const dpr = Number(overlay.dataset.dpr) || 1;
   octx.setTransform(dpr, 0, 0, dpr, 0, 0);
   octx.clearRect(0, 0, cam.width, cam.height);
+  const three = is3d();
+  const zoom = three ? view3d.zoomLevel() : cam.zoom;
+  const proj = three ? (x, y, z) => view3d.project(x, y, z) : (x, y, z) => project(cam, x, y, z);
 
   for (const l of LABELS) {
-    if (cam.zoom < l.minZoom) continue;
-    const q = project(cam, l.x, l.y, l.z || 0);
-    if (q.sx < -200 || q.sy < -50 || q.sx > cam.width + 200 || q.sy > cam.height + 50) continue;
+    if (zoom < l.minZoom) continue;
+    const q = proj(l.x, l.y, l.z || 0);
+    if (!q || q.sx < -200 || q.sy < -50 || q.sx > cam.width + 200 || q.sy > cam.height + 50) continue;
     label(octx, q.sx, q.sy, l.text, l.sub);
   }
   for (const s of sprites) {
@@ -411,7 +484,8 @@ function drawOverlay(planes, sprites, env, now) {
     label(octx, q.sx, q.sy - 6, s.label.text);
   }
   for (const h of traffic.honks) {
-    const q = project(cam, h.x, h.y, 0);
+    const q = proj(h.x, h.y, 2);
+    if (!q) continue;
     octx.globalAlpha = 1 - h.t / 1.2;
     octx.fillStyle = "#ffe066";
     octx.font = "bold 11px ui-monospace, Menlo, monospace";
@@ -425,7 +499,7 @@ function drawOverlay(planes, sprites, env, now) {
   state.hoverHex = hover?.hex || null;
   for (const sp of screenPlanes) {
     const p = sp.p;
-    const show = p.hex === state.selected || p.hex === state.hoverHex || cam.zoom > 2.2 || (!p.onGround && p.z < 1500 && cam.zoom > 1.1);
+    const show = p.hex === state.selected || p.hex === state.hoverHex || zoom > 2.2 || (!p.onGround && p.z < 1500 && zoom > 1.1);
     if (!show || !p.callsign) continue;
     const liv = airlineFor(p.callsign);
     const tag = flightLabel(p.callsign).primary;
@@ -446,7 +520,7 @@ function drawOverlay(planes, sprites, env, now) {
 
   // Edge markers for arrivals/departures that are off-screen but close.
   for (const p of planes) {
-    if (Math.hypot(p.x, p.y) > 45000 || p.altFt > 20000) continue;
+    if (three || Math.hypot(p.x, p.y) > 45000 || p.altFt > 20000) continue;
     const m = edgeMarker(cam, p);
     if (!m) continue;
     octx.save();
@@ -566,11 +640,12 @@ $("flights").addEventListener("click", (e) => {
 loadFlightInfo().catch((e) => console.warn("flight info unavailable:", e.message)); // labels fall back to callsigns
 loadLayout()
   .then((L) => {
-    buildScene(L);
+    sceneData = buildScene(L);
     LABELS = sceneLabels(L);
     traffic = new Traffic(L.traffic.map((t) => t.pts));
-    window.tinyBLR = { cam, tracker, state, traffic, layout: L };
+    window.tinyBLR = { cam, tracker, state, traffic, layout: L, get view3d() { return view3d; } };
     startFeed();
+    setView(state.view);
     requestAnimationFrame(frame);
   })
   .catch((e) => {

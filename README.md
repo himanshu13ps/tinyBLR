@@ -2,7 +2,8 @@
 
 A tiny live replica of Bengaluru's Kempegowda International Airport (BLR):
 real planes landing, taking off and taxiing, on a pixel-art model of the
-airport drawn from OpenStreetMap.
+airport drawn from OpenStreetMap. A **3D** view (top-right toggle) shows the
+same airport and planes in three.js, with pan, rotate and tilt.
 
 ![tinyBLR](docs/screenshot.png)
 
@@ -97,6 +98,28 @@ taxiways between the runways and gates, and puts the gates at the real jet
 bridges. If the runways ever change, update `RUNWAYS` in `web/js/geo.js`
 (a test checks it against `kia.json`).
 
+## The 3D view
+
+The **Pixel | 3D** toggle (or the <kbd>3</kbd> key, or `?view=3d`) switches
+to a three.js rendering of the same scene. Drag to pan, right-drag (or
+Shift+drag, or two fingers) to rotate and tilt, scroll or pinch to zoom, and
+click a plane to follow it. The choice is remembered.
+
+![tinyBLR in 3D](docs/screenshot-3d.png)
+
+No freely licensed 3D model of the real BLR terminals exists (the ones online
+are paid or can't be redistributed), so the 3D buildings are generated from the
+OpenStreetMap footprints: extruded to their height, with procedural glass,
+concrete, metal and timber textures, roof overhangs on T1 and T2, jet bridges
+and the tower. Planes are procedural low-poly airliners in airline colours,
+sized by type. The sun follows the real time in Bengaluru (shadows, dusk,
+night with runway, taxiway and street lights and lit windows), and rain and
+night respond to <kbd>R</kbd> and <kbd>N</kbd>.
+
+three.js (MIT) is vendored as one bundled module, `web/vendor/three.min.js`
+(about 200 KB gzipped), and only loads when the 3D view is opened. Rebuild it
+with `scripts/build_three.sh [version]`.
+
 ## Flight numbers and routes
 
 Aircraft broadcast a radio callsign, not the flight number on your ticket.
@@ -143,10 +166,12 @@ web/js/flightinfo.js  callsign -> flight number ("IGO6526" -> "6E 6526"), routes
 web/js/sim.js      deterministic simulated arrivals/departures/overflights
 web/js/scene.js    draws the OSM airport: runways, taxiways, buildings, roads, labels
 web/js/traffic.js  cabs, cars, autos and the occasional cow on the approach roads
-web/js/planes.js   aircraft rendering
+web/js/planes.js   aircraft rendering (pixel view)
+web/js/view3d.js   the 3D view (three.js): generated buildings, planes, sun, lights
 web/js/main.js     camera, input, render loop, UI
 web/data/kia.json  the airport, generated from OpenStreetMap
 web/data/flights.json  airline codes, routes via BLR, airports (VRS standing data)
+web/vendor/three.min.js  three.js + MapControls/Sky, bundled by scripts/build_three.sh
 scripts/           fetch_osm.py + osm_to_kia.py (map), build_flight_data.py, screenshot.py
 ```
 
@@ -162,7 +187,7 @@ scripts/           fetch_osm.py + osm_to_kia.py (map), build_flight_data.py, scr
 
 ## Credits and licences
 
-Code: MIT. Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright)
+Code: MIT. three.js © three.js authors, MIT. Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright)
 contributors, ODbL. Airline, airport and route data: Virtual Radar Server
 standing data, CC0. Flight data © adsb.lol contributors, ODbL, when live. Not
 affiliated with BIAL. Not for navigation, obviously.
